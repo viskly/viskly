@@ -82,7 +82,7 @@ is asked until you press it.
 **History.** Every dictation, kept in `~/.viskly/history.db` and never anywhere else.
 Click one to copy it, reveal the file, or delete the lot.
 
-**Permissions.** Which of the three macOS consents is actually in force, with a button
+**Permissions.** Which of the two macOS consents is actually in force, with a button
 that opens the right pane. macOS never reports a missing consent to the application; the
 only symptom is that the shortcut quietly does nothing. This tab is where that becomes
 visible.
@@ -164,13 +164,11 @@ nothing to stop the JVM exiting a second after startup.
 ## State
 
 Done: recording, transcription, pasting, the indicator, the menu bar icon, cancelling with
-Escape, packaging into a `.app` and a `.dmg`, the settings window, in-app model download,
-history, a manual update check.
+Escape, packaging into a `.app` and a `.dmg`, signing and notarisation, the settings
+window, in-app model download, history, a manual update check.
 
 Next:
 
-- **The first signed release.** Signing, notarisation and the release workflow are in
-  place and have not yet run with a Developer ID.
 - **Latency:** the remaining fixed cost per model call, now that the encoder input is
   trimmed.
 - **Quality:** VAD, a dictionary of proper nouns, filler-word removal, voice commands.
