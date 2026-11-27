@@ -37,6 +37,23 @@ class PcmBufferTest {
     }
 
     @Test
+    void tellsDigitalSilenceFromAQuietRoom() {
+        PcmBuffer buffer = new PcmBuffer(16_000, 1);
+        assertThat(buffer.isDigitalSilence()).as("nothing recorded is not silence").isFalse();
+
+        buffer.append(new byte[640], 640);
+        assertThat(buffer.isDigitalSilence()).isTrue();
+
+        // one sample with only the lowest bit set: the noise floor of a real microphone
+        buffer.append(new byte[] {0x01, 0x00}, 2);
+        assertThat(buffer.isDigitalSilence()).isFalse();
+
+        buffer.reset();
+        buffer.append(new byte[640], 640);
+        assertThat(buffer.isDigitalSilence()).as("reset forgets the earlier sound").isTrue();
+    }
+
+    @Test
     void resetMakesTheBufferReusable() {
         PcmBuffer buffer = new PcmBuffer(16_000, 1);
         buffer.append(new byte[400], 400);

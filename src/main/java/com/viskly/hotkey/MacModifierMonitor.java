@@ -36,8 +36,10 @@ import org.slf4j.LoggerFactory;
  *
  * <p>Escape is a key, not a modifier, and a global monitor gets keys only with Input
  * Monitoring, so it is not watched here but by {@link EscapeTap}, on Accessibility, and
- * only while the shortcut is held. The rest of the time this application is handed no key
- * events at all.
+ * only while a recording is in progress. The session says when that is, through
+ * {@link #recordingInProgress}: it used to be "while the shortcut is held", which was the
+ * same thing until a recording could run hands-free with the key up. The rest of the time
+ * this application is handed no key events at all.
  *
  * <p>Monitors deliver on the main thread, the one AppKit and AWT share. The handlers read
  * one field of the event and hand the work on; anything slower would stall every window of
@@ -61,6 +63,10 @@ public final class MacModifierMonitor implements HotkeyListener {
     private volatile Callbacks callbacks = NOOP;
     private volatile boolean down;
     private volatile boolean closing;
+    /** A recording is running: Escape is watched and reported, key held or not. */
+    private volatile boolean recording;
+    /** Escape arrived with the shortcut down; nothing more is reported until it comes up. */
+    private volatile boolean spent;
 
     // ofAuto: the upcall stubs and blocks are handed to AppKit, which holds on to them for
     // the life of the process. Nothing here may be freed while a monitor could still fire.
@@ -315,11 +321,17 @@ public final class MacModifierMonitor implements HotkeyListener {
                 return;
             }
             down = pressed;
-            if (pressed) {
-                escape.arm();
-            } else {
-                escape.disarm();
+            if (spent) {
+                // The hold that Escape cancelled. Its release must not reach the session
+                // as the end of a tap, and it stays "down" until then so that another
+                // modifier pressed meanwhile is not taken for a new press of this one.
+                spent = pressed;
+                return;
             }
+            // The Escape tap is not touched here any more: the session arms it once it has
+            // actually started a recording. A press it refuses, because the model is
+            // missing or the last dictation is still being transcribed, used to arm the
+            // tap anyway and swallow an Escape meant for the frontmost application.
             Callbacks target = callbacks;
             dispatcher.execute(pressed ? target::onPress : target::onRelease);
         } catch (Throwable t) {
@@ -327,14 +339,28 @@ public final class MacModifierMonitor implements HotkeyListener {
         }
     }
 
-    /** Called on the Escape tap's thread. */
-    private void escaped() {
-        if (closing || !down) {
+    @Override
+    public void recordingInProgress(boolean recording) {
+        this.recording = recording;
+        if (closing) {
             return;
         }
-        // The later release of the modifier then finds down already false and does not
-        // start a transcription.
-        down = false;
+        if (recording) {
+            escape.arm();
+        } else {
+            escape.disarm();
+        }
+    }
+
+    /** Called on the Escape tap's thread, which has already disarmed the tap. */
+    private void escaped() {
+        if (closing || !recording) {
+            return;
+        }
+        recording = false;
+        // With the shortcut still held, its release belongs to the dictation that has just
+        // been thrown away. In a hands-free recording the key is up and there is none.
+        spent = down;
         Callbacks target = callbacks;
         dispatcher.execute(target::onCancel);
     }

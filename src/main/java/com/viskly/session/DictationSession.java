@@ -3,10 +3,12 @@
 
 package com.viskly.session;
 
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.Executor;
+import java.util.function.LongSupplier;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.event.EventListener;
@@ -14,7 +16,8 @@ import org.springframework.stereotype.Component;
 
 import com.viskly.asr.SpeechEngine;
 import com.viskly.asr.TranscriptionEngine;
-import com.viskly.audio.MicrophoneCapture;
+import com.viskly.audio.Recorder;
+import com.viskly.audio.SpeechPadding;
 import com.viskly.config.VisklyProperties;
 import com.viskly.hotkey.HotkeyListener;
 import com.viskly.settings.Settings;
@@ -25,6 +28,15 @@ import com.viskly.text.TextProcessor;
  *
  * <p>The only place that knows the whole sequence. Every step is a port, so this class
  * knows neither which operating system it runs on nor which model recognises the speech.
+ *
+ * <p>What a press or a release of the shortcut means while RECORDING is {@link TapGesture}'s
+ * decision: an ordinary hold, or the double tap that leaves the recording running with no
+ * key held. This class only carries the decisions out.
+ *
+ * <p>Presses, the tap timer, the microphone reporting that it stopped by itself and the
+ * end of a transcription arrive on four different threads. One lock orders them. It is
+ * never held while the model runs or while a transcript is being delivered, so a press in
+ * that time is answered at once, with {@link SessionEvents.DictationBusy}.
  */
 @Component
 public class DictationSession {
@@ -33,23 +45,64 @@ public class DictationSession {
 
     private enum State { IDLE, RECORDING, TRANSCRIBING }
 
+    /** Runs a task after a delay, on some other thread. A seam so tests own the time. */
+    @FunctionalInterface
+    interface Later {
+        void after(long millis, Runnable task);
+    }
+
     private final HotkeyListener hotkey;
-    private final MicrophoneCapture microphone;
-    private final SpeechEngine engine;
+    private final Recorder microphone;
+    private final Transcriber engine;
     private final TextProcessor text;
     private final Settings settings;
     private final VisklyProperties props;
     private final ApplicationEventPublisher events;
+    private final Executor transcriptions;
+    private final Later later;
+    private final TapGesture gesture;
 
-    private final AtomicReference<State> state = new AtomicReference<>(State.IDLE);
+    private final Object lock = new Object();
+    private State state = State.IDLE;
+    /** Counts recordings, so a late report about an earlier one is recognised as stale. */
+    private long recording;
 
+    // Marked because of the second constructor, which tests use: with two and no marker,
+    // Spring looks for a no-argument one and fails the whole startup without it.
+    @Autowired
     public DictationSession(HotkeyListener hotkey,
-                            MicrophoneCapture microphone,
+                            Recorder microphone,
                             SpeechEngine engine,
                             TextProcessor text,
                             VisklyProperties props,
                             Settings settings,
                             ApplicationEventPublisher events) {
+        this(hotkey, microphone, new Transcriber() {
+            @Override
+            public boolean isReady() {
+                return engine.isReady();
+            }
+
+            @Override
+            public String transcribe(float[] samples, TranscriptionEngine.Request request) {
+                return engine.transcribe(samples, request);
+            }
+        }, text, props, settings, events,
+                task -> Thread.ofVirtual().name("viskly-asr").start(task),
+                DictationSession::sleepThenRun,
+                () -> System.nanoTime() / 1_000_000);
+    }
+
+    DictationSession(HotkeyListener hotkey,
+                     Recorder microphone,
+                     Transcriber engine,
+                     TextProcessor text,
+                     VisklyProperties props,
+                     Settings settings,
+                     ApplicationEventPublisher events,
+                     Executor transcriptions,
+                     Later later,
+                     LongSupplier clock) {
         this.hotkey = hotkey;
         this.microphone = microphone;
         this.engine = engine;
@@ -57,10 +110,25 @@ public class DictationSession {
         this.props = props;
         this.settings = settings;
         this.events = events;
+        this.transcriptions = transcriptions;
+        this.later = later;
+        this.gesture = new TapGesture(clock);
+    }
+
+    private static void sleepThenRun(long millis, Runnable task) {
+        Thread.ofVirtual().name("viskly-tap").start(() -> {
+            try {
+                Thread.sleep(millis);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            task.run();
+        });
     }
 
     /**
-     * We only subscribe once the whole context is up — the model is in memory, the
+     * We only subscribe once the whole context is up: the model is in memory, the
      * microphone is open. The first key press has to behave like the hundredth.
      */
     @EventListener(ApplicationReadyEvent.class)
@@ -88,60 +156,170 @@ public class DictationSession {
     }
 
     private void press() {
-        if (!engine.isReady()) {
-            // Recording audio we cannot transcribe would only produce a silent failure.
-            events.publishEvent(new SessionEvents.ModelMissing());
-            return;
+        synchronized (lock) {
+            if (state == State.TRANSCRIBING) {
+                // One dictation at a time, on purpose. But say so: the user is about to
+                // speak into a microphone that is not recording.
+                events.publishEvent(new SessionEvents.DictationBusy());
+                return;
+            }
+            if (state == State.IDLE && !engine.isReady()) {
+                // Recording audio we cannot transcribe would only produce a silent failure.
+                events.publishEvent(new SessionEvents.ModelMissing());
+                return;
+            }
+            carryOut(gesture.press());
         }
-        if (!state.compareAndSet(State.IDLE, State.RECORDING)) {
-            return; // duplicate event, or the previous transcription is still running
-        }
-        microphone.startRecording();
-        events.publishEvent(new SessionEvents.RecordingStarted());
     }
 
     private void release() {
-        if (!state.compareAndSet(State.RECORDING, State.TRANSCRIBING)) {
+        synchronized (lock) {
+            if (state != State.RECORDING) {
+                return; // the release of a press that was refused, or cancelled with Escape
+            }
+            carryOut(gesture.release(settings.handsFreeEnabled()));
+        }
+    }
+
+    /** The window for a second tap has closed. Also reached by timers that are out of date. */
+    private void tapExpired() {
+        synchronized (lock) {
+            if (state != State.RECORDING) {
+                return;
+            }
+            TapGesture.Action action = gesture.expire();
+            if (action == TapGesture.Action.NONE && gesture.awaitingSecondTap()) {
+                // Early by the clock the gesture goes by. Left alone, this would be a
+                // recording that no key and no timer will ever end.
+                later.after(gesture.millisUntilExpiry() + 1, this::tapExpired);
+                return;
+            }
+            carryOut(action);
+        }
+    }
+
+    /** Under the lock. */
+    private void carryOut(TapGesture.Action action) {
+        switch (action) {
+            case START -> start();
+            case AWAIT_SECOND_TAP ->
+                // Nothing is published. Until the window closes this is either the start
+                // of a hands-free recording or a tap to forget, and calling it "too short"
+                // now would flash an error at someone in the middle of a double tap.
+                later.after(gesture.millisUntilExpiry(), this::tapExpired);
+            case LATCH -> events.publishEvent(new SessionEvents.RecordingLatched());
+            case FINISH -> finish();
+            case DISCARD -> discardTap();
+            case RESTART -> {
+                discardTap();
+                start();
+            }
+            case NONE -> { }
+        }
+    }
+
+    /** Under the lock, in IDLE. */
+    private void start() {
+        long id = ++recording;
+        if (!microphone.startRecording(reason -> cutShort(id, reason))) {
+            gesture.reset();
+            events.publishEvent(new SessionEvents.MicrophoneUnavailable());
             return;
         }
+        state = State.RECORDING;
+        // From here until the recording ends, Escape cancels it, key held or not.
+        hotkey.recordingInProgress(true);
+        events.publishEvent(new SessionEvents.RecordingStarted());
+    }
+
+    /** Under the lock, in RECORDING: a lone tap, never followed by a second one. */
+    private void discardTap() {
         float[] samples = microphone.stopRecording();
-        int audioMillis = samples.length * 1000 / props.audio().sampleRate();
+        hotkey.recordingInProgress(false);
+        state = State.IDLE;
+        events.publishEvent(new SessionEvents.DictationDiscarded(
+                "too short: " + millis(samples) + " ms"));
+    }
+
+    /** Under the lock, in RECORDING: the audio is complete, transcribe it. */
+    private void finish() {
+        float[] samples = microphone.stopRecording();
+        hotkey.recordingInProgress(false);
+        gesture.reset();
+        int audioMillis = millis(samples);
         events.publishEvent(new SessionEvents.RecordingStopped(audioMillis, samples.length));
 
         if (audioMillis < props.audio().minSpeechMillis()) {
             // On a short or empty recording Whisper will happily invent a line of
             // film subtitles. We do not call the model, so it never gets the chance.
-            state.set(State.IDLE);
+            state = State.IDLE;
             events.publishEvent(new SessionEvents.DictationDiscarded(
                     "too short: " + audioMillis + " ms"));
             return;
         }
+        state = State.TRANSCRIBING;
+        transcriptions.execute(() -> transcribe(samples, audioMillis));
+    }
 
-        Thread.ofVirtual().name("viskly-asr").start(() -> transcribe(samples, audioMillis));
+    /** In a long: five minutes of samples times 1000 does not fit an int. */
+    private int millis(float[] samples) {
+        return (int) (samples.length * 1000L / props.audio().sampleRate());
     }
 
     /**
-     * Escape while recording. The audio is dropped without calling the model — that is
-     * this path's entire job: a way to back out of a mistake before anything lands in
+     * The microphone stopped by itself, at the length limit or because the device went
+     * away. Until now nothing said so: the indicator kept claiming to listen and everything
+     * spoken after that moment was lost without a word.
+     *
+     * <p>What was recorded is still worth transcribing. With the key held, that happens
+     * when it comes up, as it always did. In a hands-free recording nobody is holding
+     * anything, so it happens now.
+     */
+    private void cutShort(long id, Recorder.CutShort reason) {
+        synchronized (lock) {
+            if (state != State.RECORDING || id != recording) {
+                return; // about a recording that has ended since
+            }
+            boolean keyHeld = gesture.held();
+            events.publishEvent(new SessionEvents.RecordingCutShort(reason, keyHeld));
+            if (!keyHeld) {
+                finish();
+            }
+        }
+    }
+
+    /**
+     * Escape while recording. The audio is dropped without calling the model: that is
+     * this path's entire job, a way to back out of a mistake before anything lands in
      * the frontmost window.
      */
     private void cancel() {
-        if (!state.compareAndSet(State.RECORDING, State.IDLE)) {
-            return;
+        synchronized (lock) {
+            if (state != State.RECORDING) {
+                return;
+            }
+            microphone.stopRecording();
+            hotkey.recordingInProgress(false);
+            gesture.reset();
+            state = State.IDLE;
+            events.publishEvent(new SessionEvents.DictationDiscarded("cancelled with Escape"));
         }
-        microphone.stopRecording();
-        events.publishEvent(new SessionEvents.DictationDiscarded("cancelled with Escape"));
     }
 
+    /** Never under the lock: this is the slow part, and presses during it must be answered. */
     private void transcribe(float[] samples, int audioMillis) {
         try {
             long started = System.nanoTime();
             String language = settings.language();
-            String raw = engine.transcribe(samples,
+            // whisper.cpp returns nothing at all for less than a second of audio, so a
+            // short "yes" is given trailing silence first. See SpeechPadding.
+            float[] audio = SpeechPadding.pad(samples, props.audio().sampleRate());
+            String raw = engine.transcribe(audio,
                     new TranscriptionEngine.Request(language, text.hint()));
             int asrMillis = (int) ((System.nanoTime() - started) / 1_000_000);
             if (raw.isBlank()) {
-                events.publishEvent(new SessionEvents.DictationDiscarded("the model returned no text"));
+                events.publishEvent(new SessionEvents.DictationDiscarded(
+                        "the model returned no text (" + audioMillis + " ms of audio)"));
                 return;
             }
             String processed = text.process(raw, language);
@@ -154,7 +332,11 @@ public class DictationSession {
             log.error("Transcription failed", e);
             events.publishEvent(new SessionEvents.DictationDiscarded("error: " + e.getMessage()));
         } finally {
-            state.set(State.IDLE);
+            // Only now, after the listeners have delivered the text: set earlier, a new
+            // recording could start while the previous transcript is still being pasted.
+            synchronized (lock) {
+                state = State.IDLE;
+            }
         }
     }
 }

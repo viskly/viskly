@@ -22,11 +22,25 @@ public interface HotkeyListener extends AutoCloseable {
      */
     boolean isActive();
 
+    /**
+     * Told by the session when a recording begins and when it ends, however it ends.
+     * Between the two the adapter has to deliver {@link Callbacks#onCancel()} whether or
+     * not the shortcut is down: a hands-free recording runs with no key held, and Escape
+     * must still be able to throw it away. Outside the two it should not be looking at
+     * keys at all.
+     *
+     * <p>Called on the thread the callbacks arrive on, or on a timer thread; it must not
+     * block. An adapter with no separate cancel key has nothing to do here.
+     */
+    default void recordingInProgress(boolean recording) {
+    }
+
     @Override
     void close();
 
     interface Callbacks {
 
+        /** The shortcut went down. Every press is reported; what it means is the session's call. */
         void onPress();
 
         void onRelease();
