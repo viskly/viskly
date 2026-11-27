@@ -1,0 +1,131 @@
+// Copyright (C) 2026 Karol Krawczyk
+// SPDX-License-Identifier: GPL-3.0-only
+
+package com.viskly.text;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
+import java.util.List;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * The lines of one hand-editable text file under {@code ~/.viskly}, shared by the
+ * dictionary and the snippets.
+ *
+ * <p>Kept as raw lines rather than parsed entries so that adding or removing one entry
+ * from the settings window leaves everything else in the file exactly as its owner wrote
+ * it: comments, blank lines, and the lines we could not make sense of.
+ *
+ * <p>Not thread-safe; the owner synchronises.
+ */
+final class TsvFile {
+
+    private static final Logger log = LoggerFactory.getLogger(TsvFile.class);
+
+    /** What the file looked like when it was last read; a missing file is (-1, -1). */
+    private record Stamp(long modified, long size) {
+        static final Stamp MISSING = new Stamp(-1, -1);
+    }
+
+    private final Path file;
+    private final List<String> header;
+    private List<String> lines = List.of();
+    private Stamp seen;
+
+    /**
+     * @param header comment lines put at the top when the file is first created, so that
+     *               whoever opens it in an editor finds the format explained there
+     */
+    TsvFile(Path file, String... header) {
+        this.file = file;
+        this.header = List.of(header);
+    }
+
+    Path path() {
+        return file;
+    }
+
+    List<String> lines() {
+        return lines;
+    }
+
+    /**
+     * Reads the file again if it changed on disk. Called before every use, so an edit made
+     * in a text editor applies to the next dictation without a restart, and a save from
+     * the settings window never writes over an edit it has not seen. One stat per call.
+     *
+     * @return true when {@link #lines()} is new and whatever was derived from it is stale
+     */
+    boolean refresh() {
+        Stamp now = stamp();
+        if (now.equals(seen)) {
+            return false;
+        }
+        // The stamp is taken before the read: a write landing in between is read now and
+        // then once more next time, which is harmless; the other order could miss it.
+        seen = now;
+        lines = read();
+        return true;
+    }
+
+    private Stamp stamp() {
+        try {
+            BasicFileAttributes attributes = Files.readAttributes(file, BasicFileAttributes.class);
+            return new Stamp(attributes.lastModifiedTime().toMillis(), attributes.size());
+        } catch (IOException e) {
+            return Stamp.MISSING;
+        }
+    }
+
+    private List<String> read() {
+        if (!Files.isRegularFile(file)) {
+            return List.of();
+        }
+        try {
+            // Decoded by hand rather than with Files.readAllLines, which throws on the
+            // first byte that is not UTF-8. A file saved in another encoding by some editor
+            // loses the odd letter here, not every entry in it.
+            String text = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
+            if (text.startsWith("﻿")) {
+                text = text.substring(1); // a byte order mark would glue itself to the first entry
+            }
+            return text.lines().toList();
+        } catch (IOException e) {
+            log.warn("Could not read {}, carrying on without it", file, e);
+            return List.of();
+        }
+    }
+
+    /**
+     * Replaces the file's content. On failure the file and {@link #lines()} both stay as
+     * they were, so the settings window keeps showing what is really on disk.
+     */
+    boolean write(List<String> next) {
+        List<String> content = new ArrayList<>();
+        if (lines.isEmpty()) {
+            content.addAll(header);
+        }
+        content.addAll(next);
+        try {
+            Files.createDirectories(file.getParent());
+            // Written beside the real file and moved over it, as Settings.save() does: a
+            // crash mid-write leaves the previous file, not half of the new one.
+            Path beside = file.resolveSibling(file.getFileName() + ".new");
+            Files.write(beside, content, StandardCharsets.UTF_8);
+            Files.move(beside, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (IOException e) {
+            log.error("Could not write {}", file, e);
+            return false;
+        }
+        lines = List.copyOf(content);
+        seen = stamp();
+        return true;
+    }
+}
