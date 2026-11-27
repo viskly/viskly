@@ -31,7 +31,7 @@ import org.slf4j.LoggerFactory;
  * process the moment the switch goes on.
  *
  * <p>An active tap holds every key event until its callback returns, so this one exists
- * enabled only between the shortcut going down and coming up, reads nothing but the key
+ * enabled only while a recording is in progress, reads nothing but the key
  * code, and runs on a thread of its own rather than the main thread, where a busy window
  * would delay typing across the whole system. Escape itself is swallowed: it cancels the
  * dictation, and the frontmost application is not also told to close a dialog.
@@ -113,7 +113,7 @@ final class EscapeTap {
     }
 
     /**
-     * The shortcut went down. Without Accessibility nothing is attempted: creating a tap
+     * A recording started. Without Accessibility nothing is attempted: creating a tap
      * then would make macOS put up its own consent prompt, and asking belongs to the
      * permissions window, not to the middle of a sentence.
      */
@@ -134,7 +134,7 @@ final class EscapeTap {
         }
     }
 
-    /** The shortcut came up, or the dictation was cancelled: key events flow untouched. */
+    /** The recording ended, or was cancelled: key events flow untouched. */
     void disarm() {
         armed = false;
         try {
@@ -159,7 +159,7 @@ final class EscapeTap {
             MemorySegment loop = (MemorySegment) loopCurrent.invokeExact();
             loopAdd.invokeExact(loop, source, commonModes);
             // Published before it is switched, so a disarm() racing this sees the tap. A tap
-            // is created enabled; it stays so only if the shortcut is still held.
+            // is created enabled; it stays so only if the recording is still running.
             tap = created;
             tapEnable.invokeExact(created, armed);
             loopRun.invokeExact();

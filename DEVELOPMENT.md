@@ -74,7 +74,9 @@ Every one of these was hit for real. They fail silently, which is why they are l
   must be a modifier and why `MacModifierMonitor` needs nothing. The same monitor for
   `keyDown` needs Input Monitoring: without it, it installs, reports success and delivers
   nothing. Escape is therefore caught by `EscapeTap`, an active `CGEventTap`, which needs
-  Accessibility instead and is enabled only while the shortcut is held. The listen-only
+  Accessibility instead and is enabled only while a recording is in progress (the session
+  says when, through `HotkeyListener.recordingInProgress`; a hands-free recording runs with
+  the key up). The listen-only
   tap this replaced needed Input Monitoring, put up macOS's "Keystroke Receiving" prompt at
   every launch without it, and needed a restart once it was granted.
 - **Accessibility is live, and only a prompt puts the app on its list.**
@@ -94,7 +96,7 @@ Every one of these was hit for real. They fail silently, which is why they are l
   exits explicitly: a settings window opened once keeps AWT, and so the JVM, alive.
 - **An active CGEventTap upcall must not block.** Every key event waits for it, so
   blocking it freezes the keyboard for the whole machine until the timeout. `EscapeTap`
-  runs on a thread of its own and is enabled only while the shortcut is held.
+  runs on a thread of its own and is enabled only while a recording is in progress.
 - **The indicator window must never take focus.** If it does, the frontmost application
   stops being frontmost and the synthetic ⌘V pastes somewhere else.
 - **`CFRunLoop` pins its thread.** It has to be a platform thread, never a virtual one.

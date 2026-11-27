@@ -3,6 +3,8 @@
 
 package com.viskly.session;
 
+import com.viskly.audio.Recorder;
+
 /**
  * Dictation session events. The session calls nothing directly — it publishes.
  * That way the audio thread never waits on the interface, and tests need neither
@@ -17,7 +19,29 @@ public final class SessionEvents {
     public record RecordingStarted() {
     }
 
-    /** Key released, audio in hand. */
+    /**
+     * The recording became hands-free: the shortcut was tapped twice, no key is held any
+     * more, and it runs until the shortcut is pressed again, Escape, or the length limit.
+     * Always after a {@link RecordingStarted}; the microphone has been collecting since the
+     * first tap.
+     */
+    public record RecordingLatched() {
+    }
+
+    /**
+     * The microphone stopped by itself: the length limit was reached or the device went
+     * away. Nothing more is being recorded from this moment, whatever the key is doing.
+     *
+     * @param keyHeld true when the shortcut is still down. The audio so far is kept and
+     *                transcribed when the key comes up, so the indicator should stop
+     *                claiming to listen but the dictation is not over. False in a
+     *                hands-free recording, where nobody holds a key: the transcription
+     *                starts at once and {@link RecordingStopped} follows immediately.
+     */
+    public record RecordingCutShort(Recorder.CutShort reason, boolean keyHeld) {
+    }
+
+    /** The recording is over and the audio is in hand, whichever way it ended. */
     public record RecordingStopped(int millis, int samples) {
     }
 
@@ -49,5 +73,17 @@ public final class SessionEvents {
 
     /** Someone tried to dictate before the model was on disk. */
     public record ModelMissing() {
+    }
+
+    /**
+     * The shortcut was pressed while the previous dictation is still being transcribed or
+     * delivered. Nothing is recorded and nothing is queued: one dictation at a time. The
+     * press used to vanish without a trace, and with it whatever the user went on to say.
+     */
+    public record DictationBusy() {
+    }
+
+    /** The shortcut was pressed and there is no open input to record from. */
+    public record MicrophoneUnavailable() {
     }
 }

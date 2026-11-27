@@ -27,14 +27,20 @@ viskly:
 
   hotkey:
     # RIGHT_COMMAND | LEFT_COMMAND | RIGHT_OPTION | LEFT_OPTION | RIGHT_CONTROL | FN
-    # Hold the key and it records. Release it and it transcribes.
+    # Hold the key and it records. Release it and it transcribes. With hands-free on in
+    # the settings, tapping it twice keeps recording until it is pressed again.
     key: RIGHT_COMMAND
 
   audio:
     sample-rate: 16000
-    # Hard limit on a single dictation; the buffer is pre-allocated for this length
-    max-seconds: 60
-    # Below this threshold we do not call the model — Whisper hallucinates on silence
+    # Hard limit on a single dictation. The buffer is allocated for this length at startup
+    # and kept: 64 kB per second, so 300 s holds 19.2 MB whether anyone dictates or not
+    # (60 s was 3.8 MB). Reaching the limit ends the recording and says so; what was
+    # recorded is still transcribed.
+    max-seconds: 300
+    # Below this threshold we do not call the model: Whisper hallucinates on silence.
+    # Between this and 1.1 s the audio is padded with silence, because whisper.cpp
+    # returns nothing for less than a second.
     min-speech-millis: 300
 
   inject:
