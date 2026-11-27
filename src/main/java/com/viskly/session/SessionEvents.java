@@ -21,8 +21,17 @@ public final class SessionEvents {
     public record RecordingStopped(int millis, int samples) {
     }
 
-    /** The model is done. {@code asrMillis} is the transcription time alone. */
-    public record TranscriptReady(String text, int asrMillis, int audioMillis) {
+    /**
+     * The model is done. {@code text} is what gets delivered, {@code raw} what the model
+     * returned before the dictionary and the clean-up touched it. {@code asrMillis} is the
+     * transcription time alone.
+     */
+    public record TranscriptReady(String text, String raw, int asrMillis, int audioMillis) {
+
+        /** For a transcript nothing has processed: what was heard is what is delivered. */
+        public TranscriptReady(String text, int asrMillis, int audioMillis) {
+            this(text, text, asrMillis, audioMillis);
+        }
 
         /** How many times faster than real time the model ran. */
         public double realtimeFactor() {

@@ -51,7 +51,7 @@ public class WhisperCppEngine implements TranscriptionEngine, InitializingBean, 
         this.settings = settings;
     }
 
-    /** False until a model is loaded. Dictation is refused rather than attempted. */
+    @Override
     public boolean isReady() {
         return context != null;
     }
@@ -102,12 +102,16 @@ public class WhisperCppEngine implements TranscriptionEngine, InitializingBean, 
     }
 
     @Override
-    public String transcribe(float[] samples, String language) {
+    public String transcribe(float[] samples, Request request) {
         if (samples.length == 0 || !isReady()) {
             return "";
         }
         WhisperFullParams params = new WhisperFullParams(WhisperSamplingStrategy.GREEDY);
-        params.language = language;
+        params.language = request.language();
+        params.detectLanguage = false; // "auto" picks the language and still transcribes
+        if (!request.hint().isEmpty()) {
+            params.initialPrompt = request.hint();
+        }
         params.nThreads = props.effectiveThreads();
         params.printProgress = false;
         params.printTimestamps = false;
@@ -184,7 +188,12 @@ public class WhisperCppEngine implements TranscriptionEngine, InitializingBean, 
      * the context out from under the native call.
      */
     @Override
-    public void destroy() throws IOException {
+    public void destroy() {
+        close();
+    }
+
+    @Override
+    public void close() {
         synchronized (lock) {
             WhisperContext closing = context;
             context = null;

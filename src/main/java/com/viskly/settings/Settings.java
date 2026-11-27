@@ -68,6 +68,11 @@ public class Settings {
         defaults.setProperty("ui.indicatorBottomMargin", String.valueOf(props.ui().indicatorBottomMargin()));
         defaults.setProperty("history.enabled", "true");
         defaults.setProperty("model.path", props.modelPath().toString());
+        defaults.setProperty("model.id", "");
+        defaults.setProperty("microphone", "");
+        defaults.setProperty("handsfree.enabled", "true");
+        defaults.setProperty("text.removeFillers", "false");
+        defaults.setProperty("history.retentionDays", "0");
         values.putAll(defaults);
 
         load();
@@ -208,6 +213,54 @@ public class Settings {
 
     public void modelPath(Path value) {
         values.setProperty("model.path", value.toAbsolutePath().toString());
+    }
+
+    /**
+     * The catalogue id of the model in use; empty when the user picked a file of their own,
+     * in which case {@link #modelPath()} is all there is to know.
+     */
+    public String modelId() {
+        return values.getProperty("model.id");
+    }
+
+    public void modelId(String value) {
+        values.setProperty("model.id", value == null ? "" : value.strip());
+    }
+
+    /** The input device by name; empty for whatever the system uses by default. */
+    public String microphone() {
+        return values.getProperty("microphone");
+    }
+
+    public void microphone(String value) {
+        values.setProperty("microphone", value == null ? "" : value.strip());
+    }
+
+    /** Double-tap the shortcut to keep recording without holding it. */
+    public boolean handsFreeEnabled() {
+        return Boolean.parseBoolean(values.getProperty("handsfree.enabled"));
+    }
+
+    public void handsFreeEnabled(boolean value) {
+        values.setProperty("handsfree.enabled", String.valueOf(value));
+    }
+
+    /** Drop "um", "uh", "yyy" and the like before the text is delivered. */
+    public boolean removeFillers() {
+        return Boolean.parseBoolean(values.getProperty("text.removeFillers"));
+    }
+
+    public void removeFillers(boolean value) {
+        values.setProperty("text.removeFillers", String.valueOf(value));
+    }
+
+    /** Days a dictation stays in the history; 0 keeps it until it is deleted by hand. */
+    public int historyRetentionDays() {
+        return Math.clamp(intValue("history.retentionDays", 0), 0, 3650);
+    }
+
+    public void historyRetentionDays(int value) {
+        values.setProperty("history.retentionDays", String.valueOf(value));
     }
 
     public Path file() {

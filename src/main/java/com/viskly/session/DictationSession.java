@@ -12,11 +12,13 @@ import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 
-import com.viskly.asr.WhisperCppEngine;
+import com.viskly.asr.SpeechEngine;
+import com.viskly.asr.TranscriptionEngine;
 import com.viskly.audio.MicrophoneCapture;
 import com.viskly.config.VisklyProperties;
 import com.viskly.hotkey.HotkeyListener;
 import com.viskly.settings.Settings;
+import com.viskly.text.TextProcessor;
 
 /**
  * The state machine for one dictation: IDLE -&gt; RECORDING -&gt; TRANSCRIBING -&gt; IDLE.
@@ -33,7 +35,8 @@ public class DictationSession {
 
     private final HotkeyListener hotkey;
     private final MicrophoneCapture microphone;
-    private final WhisperCppEngine engine;
+    private final SpeechEngine engine;
+    private final TextProcessor text;
     private final Settings settings;
     private final VisklyProperties props;
     private final ApplicationEventPublisher events;
@@ -42,13 +45,15 @@ public class DictationSession {
 
     public DictationSession(HotkeyListener hotkey,
                             MicrophoneCapture microphone,
-                            WhisperCppEngine engine,
+                            SpeechEngine engine,
+                            TextProcessor text,
                             VisklyProperties props,
                             Settings settings,
                             ApplicationEventPublisher events) {
         this.hotkey = hotkey;
         this.microphone = microphone;
         this.engine = engine;
+        this.text = text;
         this.props = props;
         this.settings = settings;
         this.events = events;
@@ -131,14 +136,20 @@ public class DictationSession {
     private void transcribe(float[] samples, int audioMillis) {
         try {
             long started = System.nanoTime();
-            String text = engine.transcribe(samples, settings.language());
+            String language = settings.language();
+            String raw = engine.transcribe(samples,
+                    new TranscriptionEngine.Request(language, text.hint()));
             int asrMillis = (int) ((System.nanoTime() - started) / 1_000_000);
-
-            if (text.isBlank()) {
+            if (raw.isBlank()) {
                 events.publishEvent(new SessionEvents.DictationDiscarded("the model returned no text"));
                 return;
             }
-            events.publishEvent(new SessionEvents.TranscriptReady(text, asrMillis, audioMillis));
+            String processed = text.process(raw, language);
+            if (processed.isBlank()) {
+                events.publishEvent(new SessionEvents.DictationDiscarded("nothing left after clean-up"));
+                return;
+            }
+            events.publishEvent(new SessionEvents.TranscriptReady(processed, raw, asrMillis, audioMillis));
         } catch (RuntimeException e) {
             log.error("Transcription failed", e);
             events.publishEvent(new SessionEvents.DictationDiscarded("error: " + e.getMessage()));
