@@ -153,10 +153,13 @@ public class Dictionary {
     }
 
     /**
-     * The spellings the model should expect, newest first, as one line.
+     * The spellings the model should expect, as one line with the newest last.
      *
-     * <p>Newest first because the line is capped at {@link #HINT_LIMIT} and something has
-     * to give: the word added this morning is the one being dictated today.
+     * <p>The line is capped at {@link #HINT_LIMIT} and something has to give: the word
+     * added this morning is the one being dictated today, so the newest entries are the
+     * ones chosen. They go at the end because whisper.cpp keeps the tail of a prompt that
+     * is still too long for it, so if the estimate behind the cap is ever off, what falls
+     * out is the oldest of them.
      */
     public synchronized String hint() {
         refresh();
@@ -164,20 +167,20 @@ public class Dictionary {
         for (Entry entry : entries.reversed()) {
             words.add(entry.written());
         }
-        StringBuilder hint = new StringBuilder();
+        List<String> chosen = new ArrayList<>();
+        int length = 0;
         for (String word : words) {
             if (word.length() > HINT_LIMIT) {
                 continue; // could never fit, and must not keep everything older out
             }
-            if (hint.length() + (hint.isEmpty() ? 0 : 2) + word.length() > HINT_LIMIT) {
+            int needed = (chosen.isEmpty() ? 0 : 2) + word.length();
+            if (length + needed > HINT_LIMIT) {
                 break;
             }
-            if (!hint.isEmpty()) {
-                hint.append(", ");
-            }
-            hint.append(word);
+            chosen.add(word);
+            length += needed;
         }
-        return hint.toString();
+        return String.join(", ", chosen.reversed());
     }
 
     /**

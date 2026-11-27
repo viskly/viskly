@@ -134,13 +134,13 @@ class DictionaryTest {
     }
 
     @Test
-    void theHintListsSpellingsNewestFirst() throws IOException {
+    void theHintListsSpellingsNewestLast() throws IOException {
         Dictionary dictionary = loadFrom("Viskly\nwhisper flow\tWispr Flow\nwispr\tWispr Flow\nŁukasz\n");
 
-        assertThat(dictionary.hint()).isEqualTo("Łukasz, Wispr Flow, Viskly");
+        assertThat(dictionary.hint()).isEqualTo("Viskly, Wispr Flow, Łukasz");
 
         dictionary.add("", "Kraków");
-        assertThat(dictionary.hint()).isEqualTo("Kraków, Łukasz, Wispr Flow, Viskly");
+        assertThat(dictionary.hint()).isEqualTo("Viskly, Wispr Flow, Łukasz, Kraków");
     }
 
     @Test
@@ -154,8 +154,8 @@ class DictionaryTest {
         String hint = dictionary.hint();
 
         assertThat(hint.length()).isLessThanOrEqualTo(Dictionary.HINT_LIMIT).isGreaterThan(Dictionary.HINT_LIMIT - 12);
-        assertThat(hint).startsWith("Term299, Term298, ").doesNotContain("Term0,").doesNotEndWith(",")
-                .doesNotEndWith(" ");
+        assertThat(hint).endsWith(", Term298, Term299").doesNotContain("Term0,").doesNotStartWith(",")
+                .doesNotStartWith(" ");
         assertThat(hint.split(", ")).allMatch(word -> word.matches("Term\\d{3}"));
     }
 

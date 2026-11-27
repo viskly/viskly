@@ -81,6 +81,6 @@ class TextPipelineTest {
 
     @Test
     void theHintComesFromTheDictionary() {
-        assertThat(pipeline.hint()).isEqualTo("Uniwersytet Medyczny, Wispr Flow, Viskly");
+        assertThat(pipeline.hint()).isEqualTo("Viskly, Wispr Flow, Uniwersytet Medyczny");
     }
 }
