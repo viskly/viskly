@@ -34,6 +34,7 @@ You need macOS, JDK 25 and Maven.
 
 ```bash
 export JAVA_HOME=$(/usr/libexec/java_home -v 25)
+mvn validate                        # once per machine: fetch the sherpa-onnx jars
 mvn verify                          # compile and run the tests
 mvn spring-boot:run                 # run it from the terminal
 ./scripts/build-app.sh --install    # build Viskly.app into /Applications

@@ -27,7 +27,7 @@ public class InjectionConfiguration {
                     props.inject().settleMillis(),
                     settings::restoreDelayMillis);
         }
-        log.warn("No paste adapter for {} yet — text will only reach the clipboard", os);
+        log.warn("No paste adapter for {} yet: text will only reach the clipboard", os);
         return new ClipboardOnlyInjector();
     }
 }

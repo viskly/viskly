@@ -48,6 +48,14 @@ public final class Icons {
         g.draw(tick);
     }
 
+    /** Two strokes. Removing one line of a list does not need the word for it on every line. */
+    public static void cross(Graphics2D g, float x, float y, Color color) {
+        g.setColor(color);
+        g.setStroke(LINE);
+        g.draw(new java.awt.geom.Line2D.Float(x + 2.5f, y + 2.5f, x + 9.5f, y + 9.5f));
+        g.draw(new java.awt.geom.Line2D.Float(x + 9.5f, y + 2.5f, x + 2.5f, y + 9.5f));
+    }
+
     /**
      * A key cap with the symbol printed on it. People find a modifier by the symbol on the
      * keyboard, not by its name, so the name alone in a list made them translate it first.

@@ -21,10 +21,29 @@
     <java.version>25</java.version>
     <whisper-jni.version>1.7.1</whisper-jni.version>
     <sqlite.version>3.50.3.0</sqlite.version>
+    <!--
+      sherpa-onnx, the second speech runtime (Parakeet, Moonshine). It is not on Maven
+      Central. JitPack serves it, but only as whatever its build produced at the time: no
+      checksum we control, a second repository consulted for every artifact, and v2.0.3 is
+      broken there. So the jars come from the project's own GitHub release instead, each
+      pinned to a SHA-256 below, and are put into the local repository during "validate"
+      (see the plugins further down). Maven resolves dependencies before the first phase,
+      so on a machine that never built the project "mvn validate" has to be a run of its
+      own, once. After that mvn -o works: the download plugin keeps what it fetched in
+      the local repository's cache.
+
+      Moving to a newer release means changing the version and all three hashes together;
+      take the hashes from the release's asset digests and check them against a download.
+    -->
+    <sherpa-onnx.version>2.0.3</sherpa-onnx.version>
+    <sherpa-onnx.release>https://github.com/k2-fsa/sherpa-onnx/releases/download/v${sherpa-onnx.version}</sherpa-onnx.release>
+    <sherpa-onnx.jvm.sha256>ad69b6a54462ba3671782617b11d35975c8d6b7c84ae11765e3a06dd0c56c0e5</sherpa-onnx.jvm.sha256>
+    <sherpa-onnx.staging>${project.build.directory}/sherpa-onnx</sherpa-onnx.staging>
     <!-- Above Spring Boot's 2.25.4 for GHSA-qv9r-c865-cp47. Not reachable here (log4j-api
          is only a bridge to SLF4J), but a known advisory in a shipped jar is not worth
          explaining to every reader of a scan. Drop once Spring Boot manages 2.25.5. -->
     <log4j2.version>2.25.5</log4j2.version>
+    <download-plugin.version>2.0.0</download-plugin.version>
   </properties>
 
   <dependencies>
@@ -39,6 +58,14 @@
       <groupId>io.github.givimad</groupId>
       <artifactId>whisper-jni</artifactId>
       <version>${whisper-jni.version}</version>
+    </dependency>
+
+    <!-- sherpa-onnx's Java side: plain classes over JNI, no natives inside. The natives
+         are a separate jar, added per platform by the profiles at the bottom. -->
+    <dependency>
+      <groupId>com.k2fsa.sherpa.onnx</groupId>
+      <artifactId>sherpa-onnx-jvm</artifactId>
+      <version>${sherpa-onnx.version}</version>
     </dependency>
 
     <!-- history: one table, plain JDBC, no persistence framework -->
@@ -57,6 +84,53 @@
 
   <build>
     <plugins>
+      <!--
+        Fetches the sherpa-onnx jar from its GitHub release and refuses it unless the
+        SHA-256 matches. Bound to "validate", which resolves nothing, so "mvn validate" on its own
+        works on a machine that never built the project and leaves the jar in the local
+        repository for every run after it.
+      -->
+      <plugin>
+        <groupId>io.github.download-maven-plugin</groupId>
+        <artifactId>download-maven-plugin</artifactId>
+        <version>${download-plugin.version}</version>
+        <executions>
+          <execution>
+            <id>fetch-sherpa-onnx-jvm</id>
+            <phase>validate</phase>
+            <goals>
+              <goal>wget</goal>
+            </goals>
+            <configuration>
+              <url>${sherpa-onnx.release}/sherpa-onnx-jvm-${sherpa-onnx.version}.jar</url>
+              <sha256>${sherpa-onnx.jvm.sha256}</sha256>
+              <outputDirectory>${sherpa-onnx.staging}</outputDirectory>
+              <!-- Without this a file already in target/ is taken as it is, unchecked. -->
+              <overwrite>true</overwrite>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-install-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>install-sherpa-onnx-jvm</id>
+            <phase>validate</phase>
+            <goals>
+              <goal>install-file</goal>
+            </goals>
+            <configuration>
+              <file>${sherpa-onnx.staging}/sherpa-onnx-jvm-${sherpa-onnx.version}.jar</file>
+              <groupId>com.k2fsa.sherpa.onnx</groupId>
+              <artifactId>sherpa-onnx-jvm</artifactId>
+              <version>${sherpa-onnx.version}</version>
+              <packaging>jar</packaging>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
       <plugin>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-maven-plugin</artifactId>
@@ -78,5 +152,105 @@
       </plugin>
     </plugins>
   </build>
+
+  <!--
+    The sherpa-onnx natives (libsherpa-onnx-jni and the ONNX Runtime it links) for the
+    platform Maven runs on, and only that one: the application bundle carries a single
+    architecture, the one of the JDK that builds it. Anywhere else there is no native jar,
+    the code still compiles, and SherpaOnnxEngine reports that its runtime is unavailable.
+
+    These are upstream's prebuilt binaries, not built here the way whisper.cpp is for a
+    release. build-app.sh re-signs them and loads them from inside the bundle.
+  -->
+  <profiles>
+    <profile>
+      <id>sherpa-onnx-mac-aarch64</id>
+      <activation>
+        <os>
+          <family>mac</family>
+          <arch>aarch64</arch>
+        </os>
+      </activation>
+      <properties>
+        <sherpa-onnx.native>osx-aarch64</sherpa-onnx.native>
+        <sherpa-onnx.native.sha256>9c85930bcf081eb285a324f0f97eec63054a2a6ba7baf47408b83683add2a675</sherpa-onnx.native.sha256>
+      </properties>
+    </profile>
+    <profile>
+      <id>sherpa-onnx-mac-x86_64</id>
+      <activation>
+        <os>
+          <family>mac</family>
+          <arch>x86_64</arch>
+        </os>
+      </activation>
+      <properties>
+        <sherpa-onnx.native>osx-x64</sherpa-onnx.native>
+        <sherpa-onnx.native.sha256>9279efce3fe715a88197f97806a527ed7765bae8940ceba6aa82825e5ea107ef</sherpa-onnx.native.sha256>
+      </properties>
+    </profile>
+    <!-- The two above only name the jar; this one fetches, installs and depends on it. -->
+    <profile>
+      <id>sherpa-onnx-mac</id>
+      <activation>
+        <os>
+          <family>mac</family>
+        </os>
+      </activation>
+      <dependencies>
+        <dependency>
+          <groupId>com.k2fsa.sherpa.onnx</groupId>
+          <artifactId>sherpa-onnx-native-lib-${sherpa-onnx.native}</artifactId>
+          <version>${sherpa-onnx.version}</version>
+          <scope>runtime</scope>
+        </dependency>
+      </dependencies>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>io.github.download-maven-plugin</groupId>
+            <artifactId>download-maven-plugin</artifactId>
+            <version>${download-plugin.version}</version>
+            <executions>
+              <execution>
+                <id>fetch-sherpa-onnx-native</id>
+                <phase>validate</phase>
+                <goals>
+                  <goal>wget</goal>
+                </goals>
+                <configuration>
+                  <url>${sherpa-onnx.release}/sherpa-onnx-native-lib-${sherpa-onnx.native}-${sherpa-onnx.version}.jar</url>
+                  <sha256>${sherpa-onnx.native.sha256}</sha256>
+                  <outputDirectory>${sherpa-onnx.staging}</outputDirectory>
+              <!-- Without this a file already in target/ is taken as it is, unchecked. -->
+              <overwrite>true</overwrite>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-install-plugin</artifactId>
+            <executions>
+              <execution>
+                <id>install-sherpa-onnx-native</id>
+                <phase>validate</phase>
+                <goals>
+                  <goal>install-file</goal>
+                </goals>
+                <configuration>
+                  <file>${sherpa-onnx.staging}/sherpa-onnx-native-lib-${sherpa-onnx.native}-${sherpa-onnx.version}.jar</file>
+                  <groupId>com.k2fsa.sherpa.onnx</groupId>
+                  <artifactId>sherpa-onnx-native-lib-${sherpa-onnx.native}</artifactId>
+                  <version>${sherpa-onnx.version}</version>
+                  <packaging>jar</packaging>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+  </profiles>
 
 </project>

@@ -101,6 +101,12 @@ if [[ -n "${VISKLY_JDK:-}" ]]; then
   JDK="${VISKLY_JDK}"
 else
   JDK="$(/usr/libexec/java_home -v 25 2>/dev/null || true)"
+  # java_home answers with a newer or simply another JDK when it knows no 25 (a Homebrew
+  # openjdk@25 that was never linked into /Library/Java is one it does not know), and the
+  # build then fails in the compiler with "release version 25 not supported".
+  if [[ -n "${JDK}" ]] && ! is_jdk25 "${JDK}"; then
+    JDK=""
+  fi
 fi
 # A CI runner's setup-java installs into its tool cache, where java_home does not look.
 # JAVA_HOME is taken then, but only once it has proved to be a 25.
@@ -121,10 +127,12 @@ echo "==> JDK: $("${JAVA}" -version 2>&1 | head -1)"
 echo "    signing as: ${IDENTITY/#-/ad-hoc}"
 
 # jpackage bundles this JDK's own runtime, so the natives shipped beside it have to be the
-# ones for the same architecture. The names are those the two libraries use in their jars.
+# ones for the same architecture. The names are those the libraries use in their jars.
+# Maven is run with this JDK too, and its os.arch is what makes the pom fetch the
+# sherpa-onnx natives for this architecture and no other.
 case "$(sed -nE 's/^OS_ARCH="([^"]+)"$/\1/p' "${JDK}/release")" in
-  aarch64) WHISPER_NATIVES="macos-arm64"; SQLITE_NATIVES="Mac/aarch64"; JDK_ARCH="arm64" ;;
-  x86_64) WHISPER_NATIVES="macos-amd64"; SQLITE_NATIVES="Mac/x86_64"; JDK_ARCH="x86_64" ;;
+  aarch64) WHISPER_NATIVES="macos-arm64"; SQLITE_NATIVES="Mac/aarch64"; SHERPA_NATIVES="osx-aarch64"; JDK_ARCH="arm64" ;;
+  x86_64) WHISPER_NATIVES="macos-amd64"; SQLITE_NATIVES="Mac/x86_64"; SHERPA_NATIVES="osx-x64"; JDK_ARCH="x86_64" ;;
   *) echo "Unknown architecture in ${JDK}/release"; exit 1 ;;
 esac
 if [[ -n "${OWN_WHISPER}" ]]; then
@@ -159,6 +167,10 @@ macho_kind() {
 
 echo "==> Building the jar"
 cd "${ROOT}"
+# Its own run, and first: Maven resolves a build's dependencies before the first phase, so
+# on a machine that never built the project the sherpa-onnx jars have to be fetched by a
+# run that does not need them yet.
+mvn -q validate
 mvn -q clean package -DskipTests
 
 JAR="$(find "${ROOT}/target" -maxdepth 1 -name '*.jar' ! -name '*.original' | head -1)"
@@ -196,8 +208,8 @@ cp "${JAR}" "${STAGE}/"
 FAT="${STAGE}/$(basename "${JAR}")"
 
 echo "==> Signing the native libraries inside the jar"
-# whisper-jni and sqlite-jdbc keep their macOS libraries inside their own jars, which sit
-# inside ours, and ship them unsigned or ad-hoc signed. Notarisation opens archives and
+# whisper-jni, sqlite-jdbc and sherpa-onnx keep their macOS libraries inside their own jars,
+# which sit inside ours, and ship them unsigned or ad-hoc signed. Notarisation opens archives and
 # rejects any binary in them without a Developer ID signature, so they are taken out,
 # signed and put back before jpackage seals the bundle.
 NATIVES="${ROOT}/target/jar-natives"
@@ -235,7 +247,7 @@ while IFS= read -r nested; do
   # user could swap them before they are loaded. See the java-options further down.
   for lib in "${libs[@]}"; do
     case "${lib}" in
-      "${WHISPER_NATIVES}"/*|org/sqlite/native/"${SQLITE_NATIVES}"/*)
+      "${WHISPER_NATIVES}"/*|org/sqlite/native/"${SQLITE_NATIVES}"/*|sherpa-onnx/native/"${SHERPA_NATIVES}"/*)
         cp "${NATIVES}/unpacked/${lib}" "${STAGE}/natives/" ;;
     esac
   done
@@ -243,8 +255,18 @@ while IFS= read -r nested; do
   echo "    ${nested##*/}: ${#libs[@]} libraries"
 done < <(unzip -Z1 "${FAT}" 'BOOT-INF/lib/*.jar')
 rm -rf "${NATIVES}"
-for lib in libwhisper-jni.dylib libwhisper.1.dylib libggml.dylib libsqlitejdbc.dylib; do
-  [[ -f "${STAGE}/natives/${lib}" ]] || { echo "No ${lib} for ${WHISPER_NATIVES} in the jars."; exit 1; }
+# sherpa-onnx's two (its JNI bridge and the ONNX Runtime it links through @loader_path, so
+# they have to sit in one directory) are upstream's prebuilt binaries from its GitHub
+# release, pinned by SHA-256 in the pom. Unlike whisper.cpp they are not rebuilt from
+# source for a release: they are re-signed here, which makes them loadable under library
+# validation and says nothing about what is inside them.
+for lib in libwhisper-jni.dylib libwhisper.1.dylib libggml.dylib libsqlitejdbc.dylib \
+           libsherpa-onnx-jni.dylib libonnxruntime.dylib; do
+  [[ -f "${STAGE}/natives/${lib}" ]] || { echo "No ${lib} for ${JDK_ARCH} in the jars."; exit 1; }
+  if ! lipo -archs "${STAGE}/natives/${lib}" | grep -qw "${JDK_ARCH}"; then
+    echo "${lib} from the jars is not built for ${JDK_ARCH}, the JDK's architecture."
+    exit 1
+  fi
 done
 
 echo "==> Assembling the app image"
@@ -257,11 +279,21 @@ echo "==> Assembling the app image"
 MODULES="$("${JAVA}" --list-modules | cut -d'@' -f1 | grep -vE '^jdk\.(jlink|jpackage)$' | paste -sd, -)"
 
 # The JVM options, since a comment cannot sit inside the command below:
-#   whisperjni.libdir, org.sqlite.lib.*: load the natives from the bundle (see above).
+#   whisperjni.libdir, org.sqlite.lib.*, sherpa_onnx.native.path: load the natives from
+#     the bundle (see above). Without the last one sherpa-onnx unpacks its libraries into a
+#     temporary directory at first use.
 #   DisableAttachMechanism, -EnableDynamicAgentLoading: a process of the same user could
 #     otherwise attach to this JVM and run code with its Accessibility and microphone
 #     consents. It also means jcmd and jstack cannot reach a packaged build;
 #     debug with mvn spring-boot:run.
+#   UseSerialGC, Xms16m: the memory this application uses is the model, which is native;
+#     the Java heap holds a few tens of megabytes. Left to itself the JVM sizes the heap
+#     for a server: a 512 MB initial heap on a 32 GB Mac, under G1 with its worker threads
+#     and remembered sets. Measured on the dictation path (docs/performance.md), the JVM's
+#     own share of the footprint was 96 MB so and 66 MB with these two, before and after a
+#     model was loaded, and the gap widens with use because a young generation sized for
+#     512 MB is dirtied before it is first collected. Xms is where the heap starts, not a
+#     limit: it grows when something needs it.
 # $APPDIR stays literal here: the launcher expands it to Contents/app at every start.
 # shellcheck disable=SC2016
 "${JPACKAGE}" \
@@ -276,9 +308,12 @@ MODULES="$("${JAVA}" --list-modules | cut -d'@' -f1 | grep -vE '^jdk\.(jlink|jpa
   --java-options "--enable-native-access=ALL-UNNAMED" \
   --java-options "-Dapple.awt.UIElement=true" \
   --java-options "-Xss4m" \
+  --java-options "-XX:+UseSerialGC" \
+  --java-options "-Xms16m" \
   --java-options '-Dio.github.givimad.whisperjni.libdir=$APPDIR/natives' \
   --java-options '-Dorg.sqlite.lib.path=$APPDIR/natives' \
   --java-options "-Dorg.sqlite.lib.name=libsqlitejdbc.dylib" \
+  --java-options '-Dsherpa_onnx.native.path=$APPDIR/natives' \
   --java-options "-XX:+DisableAttachMechanism" \
   --java-options "-XX:-EnableDynamicAgentLoading"
 
@@ -509,6 +544,7 @@ On first launch macOS will ask about the microphone. Accessibility, for pasting 
 for Escape, is granted from Viskly's settings: Permissions, then Open. The shortcut needs
 no permission, and nothing needs a restart.
 
-The model (574 MB) is not part of the package. If you do not have it yet:
+No speech model is part of the package. The settings window downloads one; the default
+(574 MB) can also be fetched ahead of time with:
   ./scripts/get-model.sh
 INFO

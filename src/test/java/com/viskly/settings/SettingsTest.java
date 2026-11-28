@@ -83,6 +83,38 @@ class SettingsTest {
     }
 
     @Test
+    void aModelPathThatIsNotAPathFallsBackToTheDefault() throws IOException {
+        // A NUL makes Path.of throw, and that used to travel through the model store into
+        // the engine's startup and take the whole application down with it.
+        Settings settings = loadFrom("model.path=/Users/me/models/ggml\\u0000base.bin\nlanguage=en\n");
+
+        assertThat(settings.modelPath()).isEqualTo(Path.of("model.bin"));
+        assertThat(settings.language()).as("the rest of the file still counts").isEqualTo("en");
+        assertThat(loadFrom("model.path=~/models/ggml\\u0000base.bin\n").modelPath())
+                .isEqualTo(Path.of("model.bin"));
+    }
+
+    @Test
+    void aLanguageThatCouldNotBeOneFallsBackToTheDefault() throws IOException {
+        assertThat(loadFrom("language=p\\u0000l\n").language()).isEqualTo("pl");
+        assertThat(loadFrom("language=en; rm -rf\n").language()).isEqualTo("pl");
+        assertThat(loadFrom("language=auto\n").language()).isEqualTo("auto");
+        assertThat(loadFrom("language=pt-BR\n").language()).isEqualTo("pt-BR");
+
+        Settings settings = loadFrom("");
+        settings.language("d\u0000e");
+        assertThat(settings.language()).isEqualTo("pl");
+    }
+
+    @Test
+    void controlCharactersInANameAreDroppedRatherThanPassedOn() throws IOException {
+        Settings settings = loadFrom("microphone=USB\\u0000 microphone\nmodel.id=tiny\\u0000\n");
+
+        assertThat(settings.microphone()).isEqualTo("USB microphone");
+        assertThat(settings.modelId()).isEqualTo("tiny");
+    }
+
+    @Test
     void savingReplacesTheFileAndLeavesNoTemporaryBehind() throws IOException {
         Settings settings = loadFrom("hotkey=FN\n");
         settings.language("en");

@@ -42,17 +42,20 @@ public class InjectionSink {
             // The setting promises "the text only reaches the clipboard". It used to reach
             // nothing at all: this returned before anything was written.
             if (injector.copy(event.text()) == TextInjector.Result.FAILED) {
-                events.publishEvent(
-                        new SessionEvents.TextNotPasted("Could not even reach the clipboard"));
+                events.publishEvent(new SessionEvents.TextNotPasted(
+                        SessionEvents.TextNotPasted.Cause.CLIPBOARD_FAILED));
             }
             return;
         }
         switch (injector.insert(event.text())) {
             case PASTED -> log.debug("Pasted {} characters", event.text().length());
+            // Asked after the fact, and only on this path: the injector knows why it stopped
+            // at the clipboard but its answer has no room for it, and the user is owed
+            // the reason. "Paste it yourself" alone left them doing so for ever.
             case CLIPBOARD_ONLY -> events.publishEvent(
-                    new SessionEvents.TextNotPasted("Paste it yourself: Cmd+V"));
-            case FAILED -> events.publishEvent(
-                    new SessionEvents.TextNotPasted("Could not even reach the clipboard"));
+                    SessionEvents.TextNotPasted.clipboardOnly(injector.canPaste()));
+            case FAILED -> events.publishEvent(new SessionEvents.TextNotPasted(
+                    SessionEvents.TextNotPasted.Cause.CLIPBOARD_FAILED));
         }
     }
 }

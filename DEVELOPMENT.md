@@ -7,21 +7,71 @@ code: how to build it, what already went wrong, and why things are the way they 
 ## Commands
 
 ```bash
-export JAVA_HOME=$(/usr/libexec/java_home -v 25)   # required, see below
-mvn test                                            # unit tests
+export JAVA_HOME=$(/usr/libexec/java_home -v 25)   # required; check it with java -version, see the traps
+mvn validate                                        # once per machine: fetch the sherpa-onnx jars
+mvn verify                                          # compile and run the tests
 mvn spring-boot:run                                 # development
 ./scripts/build-app.sh --install                    # build Viskly.app into /Applications
 ./scripts/build-app.sh --dmg                        # also pack target/dist/Viskly-<version>-<arch>.dmg
 ./scripts/build-natives.sh                          # whisper.cpp from pinned source, see Releasing
-./scripts/get-model.sh                              # fetch the model outside the app
+./scripts/get-model.sh                              # fetch the default model outside the app
 ```
+
+`mvn validate` has to come first on a machine that never built the project, and online: it
+fetches the sherpa-onnx jars from their GitHub release into the local repository. Maven
+resolves a build's dependencies before its first phase, so `mvn verify` alone fails there
+with "Could not find artifact com.k2fsa.sherpa.onnx". After that one run everything works,
+`mvn -o` included, and `build-app.sh` does it by itself.
 
 A build meant for any other Mac needs a self-contained JDK such as Temurin 25:
 `VISKLY_JDK=<its Contents/Home> ./scripts/build-app.sh`. Homebrew's openjdk works for
 builds that stay on your own machine only; see the traps below.
 
-Logs: `~/.viskly/viskly.log`. Settings: `~/.viskly/config.properties`. History:
-`~/.viskly/history.db`. Model: `~/.viskly/models/`.
+**The model benchmark is opt-in.** `ModelBenchmark` is skipped unless `viskly.bench.models`
+names a folder of models, which is why `mvn verify` needs no model on disk:
+
+```bash
+./scripts/make-bench-audio.sh /tmp/bench-audio      # synthetic recordings; needs the voices Zosia and Samantha
+mvn test -Dtest=ModelBenchmark -Dsurefire.failIfNoSpecifiedTests=false \
+    -Dviskly.bench.models=$HOME/.viskly/models -Dviskly.bench.audio=/tmp/bench-audio
+```
+
+`RealModelDictationTest` is opt-in the same way: `-Dviskly.e2e.models=<dir>
+-Dviskly.e2e.audio=<dir>` dictates those recordings through real models and the wired
+session.
+
+`-Dviskly.bench.only=<id>,<id>` narrows it to some models and `-Dviskly.bench.floors=true`
+repeats the audio-context measurement. It reads the models and writes
+`target/model-benchmark.md`. What the numbers mean is in [docs/models.md](docs/models.md).
+
+**Two harnesses show the interface without starting Viskly.** Both live in `src/test`, are
+main classes and not tests, and point `user.home` at a temporary directory before anything
+reads it, so they never touch the real `~/.viskly`, install no shortcut and open no
+microphone.
+
+```bash
+mvn test-compile
+CP="target/classes:target/test-classes:$(mvn -q dependency:build-classpath -Dmdep.outputFile=/dev/stdout)"
+java -cp "$CP" -Dapple.awt.UIElement=true --enable-native-access=ALL-UNNAMED com.viskly.ui.SettingsPreview [directory]
+java -cp "$CP" -Dapple.awt.UIElement=true com.viskly.ui.UiShots [directory]
+```
+
+`SettingsPreview` with no argument opens the settings window to click through, over fake
+models served from localhost; with a directory it renders every section to PNG files there,
+including the states that are awkward to reach by hand, and exits. `UiShots` draws the
+history list, the recording pill and the menu bar glyph in each of their states into PNG
+files (`target/ui-shots` by default) and shows nothing on screen.
+
+Everything Viskly keeps is under `~/.viskly`:
+
+| Path | What |
+|---|---|
+| `viskly.log` | the log; the packaged app has no console |
+| `config.properties` | what the settings window saves; keys in `settings/Settings.java` and the README |
+| `history.db` | the dictations, SQLite |
+| `dictionary.tsv` | the dictionary; the format is in the comment lines at the top |
+| `snippets.tsv` | the snippets; likewise |
+| `models/` | a model of one file under its own name, a model of several in a folder named by its id, a download in progress as `<file>.part`, a copy from disk in progress as `<file>.incoming` |
 
 ## Conventions
 
@@ -32,8 +82,8 @@ Logs: `~/.viskly/viskly.log`. Settings: `~/.viskly/config.properties`. History:
 - **Comments explain why, not what.** The code is full of decisions that look arbitrary
   until you know what went wrong without them. Keep that reasoning when you touch the code
   around it.
-- **New behaviour is a new listener**, not a new call inside `DictationSession`. See
-  Architecture.
+- **New behaviour is a new listener**, not a new call inside `DictationSession`, unless it
+  changes the text every listener has to see. See Architecture.
 
 ## Releasing
 
@@ -62,6 +112,13 @@ Every one of these was hit for real. They fail silently, which is why they are l
   runs it, and the `jpackage` on `PATH` is not necessarily the one `JAVA_HOME` points at.
   A mismatch builds fine and then dies on launch with `UnsupportedClassVersionError`.
   `build-app.sh` resolves the JDK itself and verifies the bundled runtime afterwards.
+- **`/usr/libexec/java_home -v 25` can answer with another JDK.** When it knows no 25 (a
+  Homebrew `openjdk@25` that was never linked into `/Library/Java` is one it does not
+  know) it returns a newer or simply different one, and the build fails in the compiler
+  with "release version 25 not supported". `build-app.sh` runs `java -version` on whatever
+  it is given and takes only a 25: `VISKLY_JDK` first, then `java_home`, then `JAVA_HOME`,
+  and stops with the list of installed JDKs if none is. For `mvn`, set `JAVA_HOME` to the
+  JDK itself, for Homebrew `/opt/homebrew/opt/openjdk@25/libexec/openjdk.jdk/Contents/Home`.
 - **`java.awt.headless` must be set in `main()`, before `SpringApplication.run`.**
   `spring.main.headless` in `application.yml` is read after the logging and AWT decision
   has already been made, so it silently does nothing and the clipboard throws
@@ -74,13 +131,18 @@ Every one of these was hit for real. They fail silently, which is why they are l
   must be a modifier and why `MacModifierMonitor` needs nothing. The same monitor for
   `keyDown` needs Input Monitoring: without it, it installs, reports success and delivers
   nothing. Escape is therefore caught by `EscapeTap`, an active `CGEventTap`, which needs
-  Accessibility instead and is enabled only while the shortcut is held. The listen-only
-  tap this replaced needed Input Monitoring, put up macOS's "Keystroke Receiving" prompt at
-  every launch without it, and needed a restart once it was granted.
+  Accessibility instead. The session arms it through `HotkeyListener.recordingInProgress`:
+  on when the microphone has actually started a recording, off when that dictation is
+  discarded or cancelled, or when its result is claimed for delivery after the model has
+  run. So it is armed through the whole recording, key held or not (a hands-free recording
+  runs with the key up), and through the transcription, and it is off before the text is
+  pasted. A press the session refuses never arms it. The listen-only tap this replaced
+  needed Input Monitoring, put up macOS's "Keystroke Receiving" prompt at every launch
+  without it, and needed a restart once it was granted.
 - **Accessibility is live, and only a prompt puts the app on its list.**
   `AXIsProcessTrusted` turns true about a second after the switch goes on, no restart.
   `AXIsProcessTrustedWithOptions` with the prompt option is Apple's way to add the app to
-  the list; the Permissions tab calls it before opening the pane. Creating an active tap without the
+  the list; the Permissions section calls it before opening the pane. Creating an active tap without the
   consent also prompts, so `EscapeTap` checks first rather than asking mid-sentence.
 - **Consents are tied to the signature.** A local build is ad-hoc signed, so every rebuild
   looks like a new application to macOS and the Accessibility consent is wiped. While
@@ -94,7 +156,10 @@ Every one of these was hit for real. They fail silently, which is why they are l
   exits explicitly: a settings window opened once keeps AWT, and so the JVM, alive.
 - **An active CGEventTap upcall must not block.** Every key event waits for it, so
   blocking it freezes the keyboard for the whole machine until the timeout. `EscapeTap`
-  runs on a thread of its own and is enabled only while the shortcut is held.
+  runs on a thread of its own, reads nothing but the key code, and is enabled only from the
+  start of a recording until its text is handed over. With a 5 minute limit and a model
+  that can take tens of seconds, that is a much longer window than a held key used to be:
+  one more reason the callback hands Escape on and returns.
 - **The indicator window must never take focus.** If it does, the frontmost application
   stops being frontmost and the synthetic ⌘V pastes somewhere else.
 - **`CFRunLoop` pins its thread.** It has to be a platform thread, never a virtual one.
@@ -103,8 +168,8 @@ Every one of these was hit for real. They fail silently, which is why they are l
   (`Session is acquired by 1 clients`).
 - **`java.awt.Component` clashes with Spring's `@Component`.** In Swing classes the AWT
   one stays fully qualified.
-- **Native libraries hide inside jars inside the jar.** whisper-jni and sqlite-jdbc ship
-  their macOS `.dylib` files unsigned or ad-hoc signed, and notarisation rejects any
+- **Native libraries hide inside jars inside the jar.** whisper-jni, sqlite-jdbc and
+  sherpa-onnx ship their macOS `.dylib` files unsigned or ad-hoc signed, and notarisation rejects any
   unsigned binary in an archive. `build-app.sh` signs them in place before `jpackage`, or
   removes whisper's when `VISKLY_WHISPER_NATIVES` supplies our own; the nested jars have
   to go back in stored (`zip -0`), or Spring Boot refuses to read them.
@@ -121,8 +186,9 @@ Every one of these was hit for real. They fail silently, which is why they are l
 - **Released builds run under library validation** and must stay that way: without it, an
   application holding Accessibility lends that consent to any library slipped into it.
   Every library it loads is therefore signed by the team, and the natives are loaded from
-  `Contents/app/natives` inside the sealed bundle (the `whisperjni.libdir` and
-  `org.sqlite.lib.*` options), not extracted to a temporary directory. Ad-hoc builds have
+  `Contents/app/natives` inside the sealed bundle (the `whisperjni.libdir`,
+  `org.sqlite.lib.*` and `sherpa_onnx.native.path` options), not extracted to a temporary
+  directory. Ad-hoc builds have
   no team and get `disable-library-validation` back; only they do.
 - **A packaged build cannot be attached to.** `-XX:+DisableAttachMechanism` keeps other
   processes of the same user from injecting code that would inherit its consents, so
@@ -131,7 +197,15 @@ Every one of these was hit for real. They fail silently, which is why they are l
   a launcher that clears it before the JVM starts.
 - **Spring needs to be told which constructor is its own.** A bean with a second
   constructor for tests (`Settings`, `HistoryStore`) needs `@Autowired` on the other one,
-  or startup fails looking for a no-argument constructor. `WiringTest` catches it.
+  or startup fails looking for a no-argument constructor. Two tests catch it.
+  `WiringTest` builds eight beans of the core (settings, history, the text pipeline, the
+  model store and the engine) in a bare context: it is quick, and when it fails it names
+  the bean. `FullContextTest` starts the application as `main` does, with the real
+  `application.yml`, a temporary home, no display, and only the microphone's input lines
+  and the shortcut bean replaced: it covers every annotated class, found by scanning, so
+  also `TrayUi`, `SettingsWindow`, `RecordingIndicator`, `MicrophoneCapture`, the two
+  `@Configuration` classes and the binding of the properties, and it closes the context
+  as quitting does.
 - **A signed Viskly in /Applications cannot be replaced from a terminal.** Once opened, it
   falls under macOS's App Management protection: even `touch` inside the bundle fails.
   `build-app.sh --install` checks this first and says what to do: allow the terminal under
@@ -144,6 +218,52 @@ Every one of these was hit for real. They fail silently, which is why they are l
   an `audioCtx` that is not a multiple of 4 fails an assert in `ggml-metal.m` and
   whisper.cpp calls `abort()`. In 0.1.0 that killed three dictations in four longer than
   about three seconds. `WhisperCppEngine` rounds it up; keep it that way.
+- **whisper.cpp returns nothing for less than a second of audio, and says so nowhere.**
+  Version 1.7.1 decodes nothing below 101 mel frames, 1012.5 ms at 16 kHz: it returns
+  success and no segments, so a spoken "yes" came back as "the model returned no text".
+  `SpeechPadding` pads anything shorter than 1.1 s with zeros before the engine is called.
+- **Short clips need a minimum audio context.** Trimming `audioCtx` to the length of a
+  one-second clip makes whisper.cpp invent words or repeat one until the decoder gives up.
+  `WhisperCppEngine.trimmedAudioContext` gives recordings under two seconds a floor of 768
+  frames (`MIN_AUDIO_CONTEXT`), applied before the rounding to a multiple of 4 above.
+  Longer ones do not need it and would pay for it; the measurements are in
+  [docs/models.md](docs/models.md).
+- **An engine that returns an empty string is saying "silence".** A failure has to be a
+  `TranscriptionFailed`: a non-zero `whisper_full`, a native exception, a `LinkageError`,
+  no model in memory. For a long time all of those came back as `""`, which the session
+  can only read as "Nothing heard", or as a dead microphone when the room was quiet. The
+  case that showed it: out of memory, Metal refuses every command buffer and `whisper_full`
+  returns -6 within milliseconds, for every dictation. The session maps the exception to
+  `DictationDiscarded(ERROR)` with the reason in `detail`; an `Error` anywhere on that
+  path still disarms Escape and publishes the same event before it is thrown on.
+- **Parakeet gets worse the longer the clip.** It was trained on short utterances and has
+  no windowing of its own, so decoded whole, a long recording loses accuracy and uses more
+  memory. `SherpaOnnxEngine` therefore cuts anything longer than 21 s into pieces of 15 to
+  20 s with `AudioChunker`, which looks for the quietest point near each cut so it does not
+  land inside a word. The last piece may be up to a second longer, so that no piece is
+  ever a tail of a few tens of milliseconds; a piece that fails to decode is left out and
+  logged, and the dictation fails only when every piece did. whisper.cpp needs none of this: it walks long audio in 30-second
+  windows by itself.
+- **sherpa-onnx is upstream's prebuilt binaries, re-signed by us.** It is not on Maven
+  Central, so the pom fetches the Java jar and the native jar for the building machine's
+  architecture (a Maven profile per architecture) from the project's GitHub release and
+  refuses either unless its SHA-256 matches. Unlike whisper.cpp they are not rebuilt from
+  source for a release: `build-app.sh` signs the two libraries, which makes them loadable
+  under library validation and says nothing about what is inside them. Three consequences.
+  The two libraries, `libsherpa-onnx-jni.dylib` and `libonnxruntime.dylib`, must stay in
+  one directory, because the first finds the second through `@loader_path`; they are
+  loaded from `Contents/app/natives` (`sherpa_onnx.native.path`), and without that option
+  sherpa-onnx unpacks them into a temporary directory at first use. A newer release means
+  changing the version and all three hashes in the pom together (the Java jar and both
+  native jars). And the fetch is bound to `validate`, but Maven resolves dependencies
+  before the first phase of a build, so on a machine that never built the project
+  `mvn validate` has to be a run of its own before anything else; CI and `build-app.sh` do
+  that.
+- **A Swing Timer started by the indicator ticks inside tests.** The pill's meter starts a
+  30 frames per second timer whenever it shows, and a test that counts frames by calling
+  `tick()` gets frames of the timer's own in between. Tests build the meter with
+  `selfDriven` false (`new Meter(source, resized, false)`): the timer still starts and
+  stops, so that can be asserted, but it draws nothing by itself.
 - **A native crash leaves nothing in `viskly.log`.** The log simply stops, often right
   after "recording". The reason is in `~/Library/Logs/DiagnosticReports/Viskly-*.ips`:
   the faulting thread's frames, and for an assert the call site, which `otool -tv` on
@@ -153,25 +273,93 @@ Every one of these was hit for real. They fail silently, which is why they are l
 
 ## Architecture
 
-Three ports with adapters; everything else is portable and testable without an OS.
+Ports with adapters at every edge; everything else is portable and testable without an OS.
 
 ```
 com.viskly
-├─ session/DictationSession    state machine, publishes Spring events, calls nothing directly
-├─ hotkey/HotkeyListener       port → MacModifierMonitor (FFM) | ConsoleHotkeyListener
-├─ asr/TranscriptionEngine     port → WhisperCppEngine (whisper-jni)
+├─ session/
+│  ├─ DictationSession         state machine IDLE → RECORDING → TRANSCRIBING → DELIVERING
+│  ├─ TapGesture               pure: hold to talk, or two taps to latch hands-free
+│  ├─ SessionEvents            what the session publishes
+│  ├─ InjectionSink            listener: paste, or clipboard only
+│  ├─ ConsoleSink              listener: the log
+│  └─ LastDictation            listener: the last transcript, in memory, for the menu
+├─ hotkey/
+│  ├─ HotkeyListener           port → MacModifierMonitor (FFM) | ConsoleHotkeyListener
+│  └─ EscapeTap                CGEventTap for Escape, armed by the session
+├─ audio/
+│  ├─ Recorder                 port → MicrophoneCapture (chosen input, pre-allocated buffer)
+│  ├─ AudioInputs              port → JavaSoundInputs: the lines Java Sound offers
+│  ├─ MicrophoneConsent        what macOS says, read by MacMicrophoneConsent without prompting
+│  ├─ MicrophoneStatus         line, device, fallback, consent, silence: one snapshot
+│  ├─ SpeechPadding            trailing silence for recordings under 1.1 s
+│  └─ AudioLevel               signal level for the indicator
+├─ asr/
+│  ├─ SpeechEngine             the one model in memory; switchTo without a restart
+│  ├─ TranscriptionEngine      port, one adapter per runtime:
+│  ├─ WhisperCppEngine           whisper.cpp through whisper-jni (ggml files)
+│  ├─ SherpaOnnxEngine           sherpa-onnx on ONNX Runtime (Parakeet, Moonshine)
+│  └─ AudioChunker             cuts long audio at pauses for SherpaOnnxEngine
+├─ model/
+│  ├─ ModelCatalog             the models offered: URL pinned to a revision, size, SHA-256
+│  ├─ ModelSpec, ModelFile     one catalogue row and one of its files
+│  ├─ InstalledModel           a model on disk, from the catalogue or chosen by the user
+│  └─ ModelStore               what is on disk; resumable download, verified; never loads
+├─ text/
+│  ├─ TextProcessor            port → TextPipeline: snippets, then fillers, then dictionary
+│  ├─ Snippets                 ~/.viskly/snippets.tsv; whole-dictation triggers
+│  ├─ FillerWords              removes um, uh, yyy; pure
+│  ├─ Dictionary               ~/.viskly/dictionary.tsv; hint before, correction after
+│  └─ TsvFile                  the hand-editable file both share
 ├─ inject/TextInjector         port → MacTextInjector (FFM, NSPasteboard) | ClipboardOnlyInjector
-├─ audio/                      capture, pre-allocated buffer, level for the indicator
-├─ model/ModelStore            in-app download, resumable, SHA-256 verified
-├─ history/HistoryStore        SQLite over plain JDBC, one table
+├─ history/
+│  ├─ HistoryStore             listener: SQLite over plain JDBC; search, retention, delete
+│  └─ HistoryExport            Markdown or JSON Lines
+├─ health/
+│  ├─ Health                   listener: reads shortcut, model, microphone, paste; one thread
+│  └─ HealthSnapshot           the verdict, published as HealthChanged when it changes
 ├─ settings/Settings           writable config, read live rather than bound at startup
 ├─ update/UpdateCheck          on request only: compares with the latest GitHub release
-└─ ui/                         indicator, menu bar icon, settings window
+└─ ui/
+   ├─ RecordingIndicator       listener: the pill and its captions
+   ├─ TrayUi                   listener: menu bar icon, menu, notifications
+   ├─ SettingsWindow           listener: the window; hosts the History and Permissions sections
+   ├─ ModelsPane, ModelRows, ModelCard, ModelActivity
+   │                           the Models section; ModelActivity runs downloads and retries
+   ├─ GeneralPane, Languages, Microphones, Retention, Diagnostics
+   ├─ DictionaryPane, SnippetsPane, EntryList, Entries
+   ├─ HistoryList              cards, search, export, single deletes
+   └─ theme/                   the hand-drawn controls
 ```
 
-Pasting, the indicator, the icon, the log and the history are five independent listeners
-on the same events. Adding any of them required no change to the session. Keep it that
-way.
+**What the session calls, and what it only tells.** `DictationSession` drives four ports
+directly, because it needs their answers to get from a key press to a text: the
+`HotkeyListener` it subscribes to, the `Recorder` it starts and stops, and two that are new
+with this layout. `SpeechEngine` turns the samples into text; it stands in front of
+whichever `TranscriptionEngine` is loaded, so switching models never reaches the session
+(the session sees it through the package-private `Transcriber`, which is what lets the
+state machine be tested without a model). `TextProcessor` turns the model's text into the
+text to deliver, and supplies the vocabulary hint the engine is given beforehand. The text
+port is deliberately not one more listener on the transcript event: the listeners (paste,
+history, log) all have to see the same final text, and listeners have no order to rely on.
+
+Everything after the text exists is a listener. Eight components listen to
+`SessionEvents`, and the session knows none of them:
+
+| Listener | What it does with the events |
+|---|---|
+| `InjectionSink` | pastes the transcript, or leaves it on the clipboard |
+| `RecordingIndicator` | the pill: bars, wave, captions |
+| `TrayUi` | the icon's colour, the menu, the notifications |
+| `ConsoleSink` | one log line per event |
+| `HistoryStore` | records the transcript when history is on |
+| `LastDictation` | remembers the transcript for Paste last and Copy last |
+| `Health` | checks again after a dictation ended or failed |
+| `SettingsWindow` | opens on Models when a press found no model |
+
+`Health` publishes an event of its own, `HealthChanged`, and `TrayUi` and
+`RecordingIndicator` listen to that as well. Adding any of these required no change to the
+session. Keep it that way.
 
 ## Verification
 
@@ -183,11 +371,21 @@ macOS version and which Mac, and say plainly what you could not test.
 ## Open work
 
 - Latency: the remaining fixed cost per model call, now that `audioCtx` trims the encoder.
-- Quality: VAD, a dictionary of proper nouns, filler-word removal, voice commands.
+- Quality: VAD, voice commands. Not planned as things stand: writing styles or any
+  clean-up by a language model; everything after the speech model is string matching.
+- First run: an onboarding checklist; a try-it area with a live microphone meter; start
+  and stop sounds; a launch-at-login toggle in the window (today it is `build-app.sh
+  --login` only).
+- Access: keyboard and VoiceOver access to the custom controls in `ui/theme`.
+- Models: retry with backoff and a typed failure reason inside `ModelStore` (the retry
+  currently lives in `ui/ModelActivity`, and `ui/ModelRows` works the reason out of the
+  text of the store's message); per-model cancel (the store has one transfer and one `cancel()`).
 - Windows: shortcut and paste adapters. Nothing else should need to change; if it does,
   the ports were drawn in the wrong place.
 - Distribution: the first real release. Signing, the Temurin build and the bundled natives
-  have run with the Developer ID; notarisation and the Intel runner have not, and the
+  ran with the Developer ID before sherpa-onnx joined the bundle. A Developer ID or
+  notarised build with the re-signed sherpa-onnx and ONNX Runtime libraries has not been
+  run; neither has notarisation at all, nor the Intel build, with or without them. The
   first notarisation is where a missed binary would show up. The update check only points
   at the download page.
 - Security: a native launcher that clears `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS` and

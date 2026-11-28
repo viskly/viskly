@@ -18,23 +18,34 @@ logging:
     console: "%d{HH:mm:ss.SSS} %-5level %-22logger{0} %msg%n"
 
 viskly:
-  # Fetch the model with scripts/get-model.sh
+  # Used when no model has been chosen in the settings. The Models section downloads one;
+  # scripts/get-model.sh fetches this file from a terminal.
   model-path: ${user.home}/.viskly/models/ggml-large-v3-turbo-q5_0.bin
   # Recognition language, ISO-639-1. This one is content, not a leftover.
   language: pl
-  # 0 = half the available cores; taking all of them does not pay off on Apple Silicon
+  # 0 = half the available cores. On Apple Silicon the number makes no measurable
+  # difference to whisper.cpp, 2 to 8 threads decode in the same time because Metal does
+  # the work (docs/performance.md); it matters where the processor does. sherpa-onnx never
+  # takes more than four, whatever is set here.
   threads: 0
 
   hotkey:
-    # RIGHT_COMMAND | LEFT_COMMAND | RIGHT_OPTION | LEFT_OPTION | RIGHT_CONTROL | FN
-    # Hold the key and it records. Release it and it transcribes.
+    # RIGHT_COMMAND | LEFT_COMMAND | RIGHT_OPTION | LEFT_OPTION | RIGHT_CONTROL |
+    # LEFT_CONTROL | RIGHT_SHIFT | LEFT_SHIFT | FN
+    # Hold the key and it records. Release it and it transcribes. With hands-free on in
+    # the settings, tapping it twice keeps recording until it is pressed again.
     key: RIGHT_COMMAND
 
   audio:
     sample-rate: 16000
-    # Hard limit on a single dictation; the buffer is pre-allocated for this length
-    max-seconds: 60
-    # Below this threshold we do not call the model — Whisper hallucinates on silence
+    # Hard limit on a single dictation. The buffer is allocated for this length at startup
+    # and kept: 64 kB per second, so 300 s holds 19.2 MB whether anyone dictates or not
+    # (60 s was 3.8 MB). Reaching the limit ends the recording and says so; what was
+    # recorded is still transcribed.
+    max-seconds: 300
+    # Below this threshold we do not call the model: Whisper hallucinates on silence.
+    # Between this and 1.1 s the audio is padded with silence, because whisper.cpp
+    # returns nothing for less than a second.
     min-speech-millis: 300
 
   inject:

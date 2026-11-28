@@ -9,6 +9,8 @@ import java.awt.FontMetrics;
 import java.awt.Graphics2D;
 import java.awt.RenderingHints;
 import java.awt.geom.RoundRectangle2D;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * The four or five painting operations this interface is made of.
@@ -61,6 +63,28 @@ public final class Draw {
         g.setFont(font);
         FontMetrics fm = g.getFontMetrics();
         text(g, s, font, color, x + (w - fm.stringWidth(s)) / 2, centerY);
+    }
+
+    /**
+     * Breaks a paragraph into lines no wider than {@code width}. A single word longer than
+     * that gets a line to itself and runs over; cutting it would hide part of a path.
+     */
+    public static List<String> wrap(FontMetrics fm, String text, int width) {
+        List<String> lines = new ArrayList<>();
+        StringBuilder line = new StringBuilder();
+        for (String word : text.split("\\s+")) {
+            String candidate = line.isEmpty() ? word : line + " " + word;
+            if (fm.stringWidth(candidate) > width && !line.isEmpty()) {
+                lines.add(line.toString());
+                line = new StringBuilder(word);
+            } else {
+                line = new StringBuilder(candidate);
+            }
+        }
+        if (!line.isEmpty()) {
+            lines.add(line.toString());
+        }
+        return lines;
     }
 
     /** Cuts a string to fit, so a long dictation ends in an ellipsis instead of overflowing. */

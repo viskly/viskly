@@ -4,6 +4,7 @@
 package com.viskly.ui.theme;
 
 import java.awt.Color;
+import java.awt.Dimension;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
 import java.awt.LayoutManager;
@@ -16,10 +17,27 @@ public class Card extends JPanel {
     private static final long serialVersionUID = 1L;
 
     private Color accent;
+    private boolean snug;
 
     public Card(LayoutManager layout) {
         super(layout);
         setOpaque(false);
+    }
+
+    /**
+     * As tall as its content and no taller. Left to BoxLayout, a card holding anything
+     * with an unbounded height (a horizontal strut is enough) takes a share of whatever
+     * the pane has spare and opens a gap in its own middle.
+     */
+    public Card snug() {
+        this.snug = true;
+        return this;
+    }
+
+    @Override
+    public Dimension getMaximumSize() {
+        return snug ? new Dimension(Integer.MAX_VALUE, getPreferredSize().height)
+                : super.getMaximumSize();
     }
 
     /** A coloured strip down the left edge: the status of the thing inside the card. */

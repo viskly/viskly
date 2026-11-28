@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.List;
@@ -68,6 +69,11 @@ public class Settings {
         defaults.setProperty("ui.indicatorBottomMargin", String.valueOf(props.ui().indicatorBottomMargin()));
         defaults.setProperty("history.enabled", "true");
         defaults.setProperty("model.path", props.modelPath().toString());
+        defaults.setProperty("model.id", "");
+        defaults.setProperty("microphone", "");
+        defaults.setProperty("handsfree.enabled", "true");
+        defaults.setProperty("text.removeFillers", "false");
+        defaults.setProperty("history.retentionDays", "0");
         values.putAll(defaults);
 
         load();
@@ -80,6 +86,8 @@ public class Settings {
      * take the whole context down with no window and no icon; an unknown shortcut name
      * reached {@code ModifierKey.valueOf} in the menu bar icon and the settings window,
      * leaving the user no way in and no way to quit. Either now falls back to the default.
+     * So does a model path that is no path at all: a NUL in it made {@code Path.of} throw
+     * inside the model store, during the engine's startup, with the same result.
      */
     private void load() {
         if (!Files.exists(file)) {
@@ -105,12 +113,23 @@ public class Settings {
                     defaults.getProperty("hotkey"));
             values.setProperty("hotkey", defaults.getProperty("hotkey"));
         }
-        if (values.getProperty("language").isBlank()) {
+        if (!isLanguage(values.getProperty("language"))) {
+            if (!values.getProperty("language").isBlank()) {
+                log.warn("The language in {} is not a language code, using {}", file,
+                        defaults.getProperty("language"));
+            }
             values.setProperty("language", defaults.getProperty("language"));
         }
         if (values.getProperty("model.path").isBlank()) {
             values.setProperty("model.path", defaults.getProperty("model.path"));
+        } else if (path(values.getProperty("model.path")) == null) {
+            log.warn("The model path in {} is not a path, using {}", file, defaults.getProperty("model.path"));
+            values.setProperty("model.path", defaults.getProperty("model.path"));
         }
+        // Names, compared and shown but never opened as files. A control character in one
+        // can only be an accident of editing, and it would travel into native calls.
+        values.setProperty("microphone", printable(values.getProperty("microphone")));
+        values.setProperty("model.id", printable(values.getProperty("model.id")));
         log.info("Settings loaded from {}", file);
     }
 
@@ -156,7 +175,33 @@ public class Settings {
 
     public void language(String value) {
         values.setProperty("language",
-                value == null || value.isBlank() ? defaults.getProperty("language") : value.strip());
+                value != null && isLanguage(value.strip()) ? value.strip() : defaults.getProperty("language"));
+    }
+
+    /**
+     * A code such as {@code pl}, {@code pt-BR} or {@code auto}, or a name such as
+     * {@code polish}, which whisper.cpp also takes. Not checked against a list, since the
+     * models differ in what they know; only that it is the shape of one. It is handed to
+     * the native side as it is, where anything else fails every dictation.
+     */
+    private static boolean isLanguage(String value) {
+        return value != null && value.matches("[\\p{L}\\p{N}_-]{1,32}");
+    }
+
+    private static String printable(String value) {
+        return value == null ? "" : value.replaceAll("\\p{Cntrl}", "").strip();
+    }
+
+    /** Null when the text is not a path on this system; a leading {@code ~/} is the home folder. */
+    private static Path path(String value) {
+        try {
+            if (value.startsWith("~/")) {
+                return Path.of(System.getProperty("user.home"), value.substring(2));
+            }
+            return Path.of(value);
+        } catch (InvalidPathException e) {
+            return null;
+        }
     }
 
     public boolean injectEnabled() {
@@ -199,15 +244,62 @@ public class Settings {
      * that is how anyone editing the file by hand writes a path.
      */
     public Path modelPath() {
-        String value = values.getProperty("model.path");
-        if (value.startsWith("~/")) {
-            return Path.of(System.getProperty("user.home"), value.substring(2));
-        }
-        return Path.of(value);
+        // Checked when the file was loaded, so this cannot fail; the fallback is for a
+        // default that somehow could.
+        Path path = path(values.getProperty("model.path"));
+        return path != null ? path : Path.of(defaults.getProperty("model.path"));
     }
 
     public void modelPath(Path value) {
         values.setProperty("model.path", value.toAbsolutePath().toString());
+    }
+
+    /**
+     * The catalogue id of the model in use; empty when the user picked a file of their own,
+     * in which case {@link #modelPath()} is all there is to know.
+     */
+    public String modelId() {
+        return values.getProperty("model.id");
+    }
+
+    public void modelId(String value) {
+        values.setProperty("model.id", printable(value));
+    }
+
+    /** The input device by name; empty for whatever the system uses by default. */
+    public String microphone() {
+        return values.getProperty("microphone");
+    }
+
+    public void microphone(String value) {
+        values.setProperty("microphone", printable(value));
+    }
+
+    /** Double-tap the shortcut to keep recording without holding it. */
+    public boolean handsFreeEnabled() {
+        return Boolean.parseBoolean(values.getProperty("handsfree.enabled"));
+    }
+
+    public void handsFreeEnabled(boolean value) {
+        values.setProperty("handsfree.enabled", String.valueOf(value));
+    }
+
+    /** Drop "um", "uh", "yyy" and the like before the text is delivered. */
+    public boolean removeFillers() {
+        return Boolean.parseBoolean(values.getProperty("text.removeFillers"));
+    }
+
+    public void removeFillers(boolean value) {
+        values.setProperty("text.removeFillers", String.valueOf(value));
+    }
+
+    /** Days a dictation stays in the history; 0 keeps it until it is deleted by hand. */
+    public int historyRetentionDays() {
+        return Math.clamp(intValue("history.retentionDays", 0), 0, 3650);
+    }
+
+    public void historyRetentionDays(int value) {
+        values.setProperty("history.retentionDays", String.valueOf(value));
     }
 
     public Path file() {
