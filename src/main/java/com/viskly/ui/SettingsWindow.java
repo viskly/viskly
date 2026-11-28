@@ -409,7 +409,7 @@ public class SettingsWindow {
     private JComponent historyPane() {
         historyPane = new Pane("Kept on this machine", "History", Ink.OK);
 
-        historyList = new HistoryList();
+        historyList = new HistoryList(history);
         historyList.onCopy(this::copy);
         JScrollPane scroller = Scroll.of(historyList);
         scroller.setAlignmentX(JComponent.LEFT_ALIGNMENT);

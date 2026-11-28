@@ -91,10 +91,7 @@ public class HistoryList extends JPanel {
     /** As many cards as the settings window asks for when nothing is being searched. */
     private static final int LIMIT = 200;
 
-    /** See {@link #source}. */
-    private static volatile HistoryStore shared;
-
-    private final transient HistoryStore own;
+    private final transient HistoryStore store;
     private final transient List<Dictation> rows = new ArrayList<>();
     private transient Consumer<Dictation> onCopy = dictation -> { };
     private int copied = -1;
@@ -113,33 +110,15 @@ public class HistoryList extends JPanel {
     private long asked;
 
     /**
-     * For the settings window as it is: it builds the list with no arguments and hands it
-     * rows. The store then comes from {@link #source}.
+     * @param store what search, export and delete work on; null for a plain list of the
+     *              rows it is handed, with no toolbar
      */
-    public HistoryList() {
-        this(null);
-    }
-
     public HistoryList(HistoryStore store) {
-        this.own = store;
+        this.store = store;
         setOpaque(false);
         setLayout(new BoxLayout(this, BoxLayout.Y_AXIS));
         fade.setRepeats(false);
         pause.setRepeats(false);
-    }
-
-    /**
-     * The store for lists built without one. A static, which this code otherwise avoids:
-     * the list is created by the settings window with {@code new HistoryList()}, and
-     * search, export and delete have to reach the store from inside it. The day the window
-     * passes the store to the constructor, this and {@code HistoryListSource} can go.
-     */
-    public static void source(HistoryStore store) {
-        shared = store;
-    }
-
-    private HistoryStore store() {
-        return own != null ? own : shared;
     }
 
     public void onCopy(Consumer<Dictation> listener) {
@@ -152,7 +131,7 @@ public class HistoryList extends JPanel {
      * changed and the search is run again.
      */
     public void reload(List<Dictation> next) {
-        if (store() != null && !query().isEmpty()) {
+        if (store != null && !query().isEmpty()) {
             refresh();
             return;
         }
@@ -163,7 +142,6 @@ public class HistoryList extends JPanel {
 
     /** Asks the store again for whatever the search field says. Returns at once. */
     private void refresh() {
-        HistoryStore store = store();
         if (store == null) {
             return;
         }
@@ -184,7 +162,6 @@ public class HistoryList extends JPanel {
 
     /** The total is a second query, so it is fetched behind the cards rather than before them. */
     private void count() {
-        HistoryStore store = store();
         if (store == null) {
             return;
         }
@@ -229,7 +206,7 @@ public class HistoryList extends JPanel {
         if (inline && toolbar != null) {
             add(toolbar);
         }
-        boolean removable = store() != null;
+        boolean removable = store != null;
         for (int i = 0; i < rows.size(); i++) {
             add(new Item(rows.get(i), i, removable));
             add(Box.createVerticalStrut(8));
@@ -270,7 +247,6 @@ public class HistoryList extends JPanel {
     }
 
     private void delete(int index) {
-        HistoryStore store = store();
         Dictation dictation = rows.get(index);
         armed = -1;
         if (store == null) {
@@ -285,7 +261,6 @@ public class HistoryList extends JPanel {
     // ---------- export ----------
 
     private void export() {
-        HistoryStore store = store();
         if (store == null) {
             return;
         }
@@ -359,7 +334,7 @@ public class HistoryList extends JPanel {
     @Override
     public void addNotify() {
         super.addNotify();
-        if (toolbar != null || store() == null) {
+        if (toolbar != null || store == null) {
             return;
         }
         toolbar = new Toolbar();
