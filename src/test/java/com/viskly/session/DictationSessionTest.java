@@ -113,7 +113,7 @@ class DictationSessionTest {
         assertThat(lastEvent(TranscriptReady.class).audioMillis()).isEqualTo(2_000);
         assertThat(engine.requests).singleElement()
                 .isEqualTo(new TranscriptionEngine.Request(settings.language(), ""));
-        assertThat(hotkey.recordingSignals).as("Escape is watched for the recording only")
+        assertThat(hotkey.recordingSignals).as("Escape is watched until the text is handed over")
                 .containsExactly(true, false);
     }
 
@@ -287,6 +287,105 @@ class DictationSessionTest {
         assertThat(lastEvent(TranscriptReady.class).text()).isEqualTo("hello");
     }
 
+    // ---------- Escape while the model runs ----------
+
+    @Test
+    void escapeWhileTranscribingThrowsTheResultAwayWhenItArrives() {
+        hotkey.press();
+        after(2_000);
+        hotkey.release();
+
+        hotkey.cancel();
+
+        assertThat(events).as("said at once, not when the model is done").containsExactly(
+                new RecordingStarted(), new RecordingStopped(2_000, 2 * RATE),
+                new DictationDiscarded(Reason.CANCELLED, "cancelled with Escape while transcribing"));
+        assertThat(hotkey.recordingSignals).as("Escape goes back to the frontmost application")
+                .containsExactly(true, false);
+
+        runTranscription();
+
+        assertThat(engine.calls).as("the model call itself cannot be stopped").isEqualTo(1);
+        assertThat(events).as("and its text goes nowhere").hasSize(3);
+        assertThat(events).noneMatch(TranscriptReady.class::isInstance);
+    }
+
+    @Test
+    void afterEscapeTheNextDictationDoesNotWaitForTheAbandonedOne() {
+        hotkey.press();
+        after(2_000);
+        hotkey.release();
+        hotkey.cancel();
+        engine.result = "the abandoned one";
+
+        hotkey.press();
+
+        assertThat(events).noneMatch(DictationBusy.class::isInstance);
+        assertThat(microphone.starts).isEqualTo(2);
+
+        transcriptions.poll().run(); // the abandoned call comes back in the middle of it
+        assertThat(microphone.recording).as("and must not end the new recording").isTrue();
+        assertThat(events).noneMatch(TranscriptReady.class::isInstance);
+
+        engine.result = "the new one";
+        after(2_000);
+        hotkey.release();
+        runTranscription();
+
+        assertThat(events).filteredOn(TranscriptReady.class::isInstance).singleElement()
+                .extracting(event -> ((TranscriptReady) event).text()).isEqualTo("the new one");
+        assertThat(hotkey.recordingSignals).containsExactly(true, false, true, false);
+    }
+
+    @Test
+    void anAbandonedCallThatFailsSaysNothingMore() {
+        hotkey.press();
+        after(2_000);
+        hotkey.release();
+        hotkey.cancel();
+        engine.failure = new IllegalStateException("out of memory");
+
+        runTranscription();
+
+        assertThat(events).filteredOn(DictationDiscarded.class::isInstance).singleElement()
+                .isEqualTo(new DictationDiscarded(Reason.CANCELLED, "cancelled with Escape while transcribing"));
+
+        engine.failure = null;
+        dictateFor(2_000);
+        assertThat(lastEvent(TranscriptReady.class).text()).as("and the session is not stuck").isEqualTo("hello");
+    }
+
+    @Test
+    void escapeOnceTheTextIsBeingDeliveredIsTooLate() {
+        // Listeners run inside publishEvent: the paste is happening at this point.
+        onEvent = event -> {
+            if (event instanceof TranscriptReady) {
+                hotkey.cancel();
+            }
+        };
+
+        dictateFor(2_000);
+
+        assertThat(events).as("no claim of a cancellation over a paste that happened")
+                .noneMatch(DictationDiscarded.class::isInstance);
+        assertThat(hotkey.recordingSignals).containsExactly(true, false);
+
+        hotkey.press();
+        assertThat(microphone.starts).isEqualTo(2);
+    }
+
+    @Test
+    void escapeWithNothingInProgressDoesNothing() {
+        hotkey.cancel();
+        dictateFor(2_000);
+        events.clear();
+
+        hotkey.cancel();
+
+        assertThat(events).isEmpty();
+        assertThat(hotkey.recordingSignals).containsExactly(true, false);
+    }
+
     // ---------- a press while the previous dictation is still in flight ----------
 
     @Test
@@ -301,9 +400,10 @@ class DictationSessionTest {
 
         assertThat(events).containsExactly(new DictationBusy());
         assertThat(microphone.starts).as("no second recording, and none queued").isEqualTo(1);
-        assertThat(hotkey.recordingSignals).containsExactly(true, false);
+        assertThat(hotkey.recordingSignals).as("Escape is still watched").containsExactly(true);
 
         runTranscription();
+        assertThat(hotkey.recordingSignals).containsExactly(true, false);
         assertThat(events).filteredOn(TranscriptReady.class::isInstance).hasSize(1);
         assertThat(transcriptions).isEmpty();
 
@@ -371,9 +471,9 @@ class DictationSessionTest {
         assertThat(events).containsExactly(new RecordingCutShort(Recorder.CutShort.LIMIT, false),
                 new RecordingStopped(300_000, 300 * RATE));
         assertThat(microphone.recording).isFalse();
-        assertThat(hotkey.recordingSignals).last().isEqualTo(false);
 
         runTranscription();
+        assertThat(hotkey.recordingSignals).last().isEqualTo(false);
         assertThat(lastEvent(TranscriptReady.class).audioMillis()).isEqualTo(300_000);
 
         // The press that would have ended it starts the next dictation instead.
@@ -444,11 +544,12 @@ class DictationSessionTest {
         hotkey.press();
         assertThat(microphone.recording).as("ends on the way down").isFalse();
         assertThat(lastEvent(RecordingStopped.class).millis()).isEqualTo(20_000);
-        assertThat(hotkey.recordingSignals).containsExactly(true, false);
+        assertThat(hotkey.recordingSignals).as("armed while the model runs").containsExactly(true);
 
         after(80);
         hotkey.release();
         runTranscription();
+        assertThat(hotkey.recordingSignals).containsExactly(true, false);
 
         assertThat(lastEvent(TranscriptReady.class).text()).isEqualTo("hello");
         assertThat(events).noneMatch(DictationBusy.class::isInstance);

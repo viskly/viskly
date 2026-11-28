@@ -25,7 +25,8 @@ import com.viskly.settings.Settings;
 import com.viskly.text.TextProcessor;
 
 /**
- * The state machine for one dictation: IDLE -&gt; RECORDING -&gt; TRANSCRIBING -&gt; IDLE.
+ * The state machine for one dictation: IDLE -&gt; RECORDING -&gt; TRANSCRIBING -&gt;
+ * DELIVERING -&gt; IDLE.
  *
  * <p>The only place that knows the whole sequence. Every step is a port, so this class
  * knows neither which operating system it runs on nor which model recognises the speech.
@@ -38,13 +39,28 @@ import com.viskly.text.TextProcessor;
  * end of a transcription arrive on four different threads. One lock orders them. It is
  * never held while the model runs or while a transcript is being delivered, so a press in
  * that time is answered at once, with {@link SessionEvents.DictationBusy}.
+ *
+ * <p>Escape ends a dictation from the first sample until the moment its text is handed
+ * to the listeners. While recording it drops the audio. While the model runs it cannot
+ * stop the model, a native call with no way in, so it abandons the result instead: see
+ * {@link #cancel()}.
  */
 @Component
 public class DictationSession {
 
     private static final Logger log = LoggerFactory.getLogger(DictationSession.class);
 
-    private enum State { IDLE, RECORDING, TRANSCRIBING }
+    private enum State {
+        IDLE,
+        RECORDING,
+        /** The model has the audio. Escape still applies. */
+        TRANSCRIBING,
+        /**
+         * The listeners have the outcome: the text is being pasted. Too late for Escape,
+         * and too early for the next recording.
+         */
+        DELIVERING
+    }
 
     /** Runs a task after a delay, on some other thread. A seam so tests own the time. */
     @FunctionalInterface
@@ -67,6 +83,11 @@ public class DictationSession {
     private State state = State.IDLE;
     /** Counts recordings, so a late report about an earlier one is recognised as stale. */
     private long recording;
+    /**
+     * The recording whose result is awaited or being delivered, 0 for none. A model call
+     * that comes back to find another number here was abandoned with Escape.
+     */
+    private long awaited;
 
     // Marked because of the second constructor, which tests use: with two and no marker,
     // Spring looks for a no-argument one and fails the whole startup without it.
@@ -170,7 +191,7 @@ public class DictationSession {
 
     private void press() {
         synchronized (lock) {
-            if (state == State.TRANSCRIBING) {
+            if (state == State.TRANSCRIBING || state == State.DELIVERING) {
                 // One dictation at a time, on purpose. But say so: the user is about to
                 // speak into a microphone that is not recording.
                 events.publishEvent(new SessionEvents.DictationBusy());
@@ -247,7 +268,8 @@ public class DictationSession {
             return;
         }
         state = State.RECORDING;
-        // From here until the recording ends, Escape cancels it, key held or not.
+        // From here until the text is on its way to the listeners, Escape cancels the
+        // dictation, key held or not.
         hotkey.recordingInProgress(true);
         events.publishEvent(new SessionEvents.RecordingStarted());
     }
@@ -264,7 +286,6 @@ public class DictationSession {
     /** Under the lock, in RECORDING: the audio is complete, transcribe it. */
     private void finish() {
         float[] samples = microphone.stopRecording();
-        hotkey.recordingInProgress(false);
         gesture.reset();
         int audioMillis = millis(samples);
         events.publishEvent(new SessionEvents.RecordingStopped(audioMillis, samples.length));
@@ -272,13 +293,20 @@ public class DictationSession {
         if (audioMillis < props.audio().minSpeechMillis()) {
             // On a short or empty recording Whisper will happily invent a line of
             // film subtitles. We do not call the model, so it never gets the chance.
+            hotkey.recordingInProgress(false);
             state = State.IDLE;
             events.publishEvent(new SessionEvents.DictationDiscarded(
                     Reason.TOO_SHORT, "too short: " + audioMillis + " ms"));
             return;
         }
+        // Escape stays watched: the hotkey is not told the recording is over until the
+        // result is claimed in transcribe(), or abandoned in cancel(). With a five minute
+        // hands-free recording the model can take tens of seconds, and until this there
+        // was no way to say "never mind" once the key was up.
         state = State.TRANSCRIBING;
-        transcriptions.execute(() -> transcribe(samples, audioMillis));
+        long id = recording;
+        awaited = id;
+        transcriptions.execute(() -> transcribe(id, samples, audioMillis));
     }
 
     /** In a long: five minutes of samples times 1000 does not fit an int. */
@@ -309,21 +337,37 @@ public class DictationSession {
     }
 
     /**
-     * Escape while recording. The audio is dropped without calling the model: that is
-     * this path's entire job, a way to back out of a mistake before anything lands in
-     * the frontmost window.
+     * Escape. A way to back out of a mistake before anything lands in the frontmost
+     * window.
+     *
+     * <p>While recording, the audio is dropped without calling the model.
+     *
+     * <p>While transcribing, the model cannot be interrupted: it is one native call, and
+     * neither runtime offers a way to stop it that is safe to use from another thread.
+     * So the call is left to finish and its result is thrown away when it arrives; the
+     * session does not wait for that. It is idle again at once, which is what the user
+     * asked for, and a dictation started meanwhile simply queues behind the abandoned
+     * call inside the engine, which runs one at a time.
+     *
+     * <p>While delivering, nothing: the text is already on its way to the frontmost
+     * window, and announcing "cancelled" over a paste that then happens would be a lie.
      */
     private void cancel() {
         synchronized (lock) {
-            if (state != State.RECORDING) {
-                return;
+            if (state == State.RECORDING) {
+                microphone.stopRecording();
+                hotkey.recordingInProgress(false);
+                gesture.reset();
+                state = State.IDLE;
+                events.publishEvent(new SessionEvents.DictationDiscarded(
+                        Reason.CANCELLED, "cancelled with Escape"));
+            } else if (state == State.TRANSCRIBING) {
+                awaited = 0;
+                hotkey.recordingInProgress(false);
+                state = State.IDLE;
+                events.publishEvent(new SessionEvents.DictationDiscarded(
+                        Reason.CANCELLED, "cancelled with Escape while transcribing"));
             }
-            microphone.stopRecording();
-            hotkey.recordingInProgress(false);
-            gesture.reset();
-            state = State.IDLE;
-            events.publishEvent(new SessionEvents.DictationDiscarded(
-                    Reason.CANCELLED, "cancelled with Escape"));
         }
     }
 
@@ -338,43 +382,72 @@ public class DictationSession {
     }
 
     /** Never under the lock: this is the slow part, and presses during it must be answered. */
-    private void transcribe(float[] samples, int audioMillis) {
+    private void transcribe(long id, float[] samples, int audioMillis) {
         try {
-            long started = System.nanoTime();
-            String language = settings.language();
-            // whisper.cpp returns nothing at all for less than a second of audio, so a
-            // short "yes" is given trailing silence first. See SpeechPadding.
-            float[] audio = SpeechPadding.pad(samples, props.audio().sampleRate());
-            String raw = engine.transcribe(audio,
-                    new TranscriptionEngine.Request(language, text.hint()));
-            int asrMillis = (int) ((System.nanoTime() - started) / 1_000_000);
-            if (raw.isBlank()) {
-                // Told apart only here, after the fact, so that a recording of nothing
-                // but zeros is still given to the model exactly as it always was.
-                events.publishEvent(silent(samples)
-                        ? new SessionEvents.DictationDiscarded(Reason.SILENT_MICROPHONE,
-                                "the microphone delivered only zeros (" + audioMillis + " ms of audio)")
-                        : new SessionEvents.DictationDiscarded(Reason.NOTHING_HEARD,
-                                "the model returned no text (" + audioMillis + " ms of audio)"));
-                return;
+            Object outcome;
+            try {
+                outcome = outcome(samples, audioMillis);
+            } catch (RuntimeException e) {
+                log.error("Transcription failed", e);
+                outcome = new SessionEvents.DictationDiscarded(Reason.ERROR, "error: " + e.getMessage());
             }
-            String processed = text.process(raw, language);
-            if (processed.isBlank()) {
+            synchronized (lock) {
+                if (awaited != id) {
+                    // Escape arrived while the model was running. The user has been told
+                    // and may be recording again already; this result belongs to nobody.
+                    log.debug("Dropped the result of a cancelled dictation");
+                    return;
+                }
+                // Claimed. From here Escape belongs to the frontmost application again.
+                state = State.DELIVERING;
+                hotkey.recordingInProgress(false);
+            }
+            try {
+                events.publishEvent(outcome);
+            } catch (RuntimeException e) {
+                // A listener threw while delivering. The pill and the icon must still
+                // be told that this dictation is over.
+                log.error("Delivering the transcript failed", e);
                 events.publishEvent(new SessionEvents.DictationDiscarded(
-                        Reason.NOTHING_LEFT, "nothing left after clean-up"));
-                return;
+                        Reason.ERROR, "error: " + e.getMessage()));
             }
-            events.publishEvent(new SessionEvents.TranscriptReady(processed, raw, asrMillis, audioMillis));
-        } catch (RuntimeException e) {
-            log.error("Transcription failed", e);
-            events.publishEvent(new SessionEvents.DictationDiscarded(
-                    Reason.ERROR, "error: " + e.getMessage()));
         } finally {
             // Only now, after the listeners have delivered the text: set earlier, a new
             // recording could start while the previous transcript is still being pasted.
+            // And only if this is still the dictation in hand: after Escape the session
+            // has moved on, perhaps into a new recording that this must not end.
             synchronized (lock) {
-                state = State.IDLE;
+                if (awaited == id) {
+                    awaited = 0;
+                    state = State.IDLE;
+                }
             }
         }
+    }
+
+    /** What the dictation came to: a {@link SessionEvents.TranscriptReady} or the reason there is none. */
+    private Object outcome(float[] samples, int audioMillis) {
+        long started = System.nanoTime();
+        String language = settings.language();
+        // whisper.cpp returns nothing at all for less than a second of audio, so a
+        // short "yes" is given trailing silence first. See SpeechPadding.
+        float[] audio = SpeechPadding.pad(samples, props.audio().sampleRate());
+        String raw = engine.transcribe(audio,
+                new TranscriptionEngine.Request(language, text.hint()));
+        int asrMillis = (int) ((System.nanoTime() - started) / 1_000_000);
+        if (raw.isBlank()) {
+            // Told apart only here, after the fact, so that a recording of nothing
+            // but zeros is still given to the model exactly as it always was.
+            return silent(samples)
+                    ? new SessionEvents.DictationDiscarded(Reason.SILENT_MICROPHONE,
+                            "the microphone delivered only zeros (" + audioMillis + " ms of audio)")
+                    : new SessionEvents.DictationDiscarded(Reason.NOTHING_HEARD,
+                            "the model returned no text (" + audioMillis + " ms of audio)");
+        }
+        String processed = text.process(raw, language);
+        if (processed.isBlank()) {
+            return new SessionEvents.DictationDiscarded(Reason.NOTHING_LEFT, "nothing left after clean-up");
+        }
+        return new SessionEvents.TranscriptReady(processed, raw, asrMillis, audioMillis);
     }
 }
