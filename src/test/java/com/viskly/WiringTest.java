@@ -11,8 +11,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 
+import com.viskly.asr.SpeechEngine;
 import com.viskly.config.VisklyProperties;
 import com.viskly.history.HistoryStore;
+import com.viskly.model.ModelStore;
 import com.viskly.settings.Settings;
 import com.viskly.update.UpdateCheck;
 
@@ -41,9 +43,13 @@ class WiringTest {
                     new VisklyProperties.Inject(true, 40, 200),
                     new VisklyProperties.Ui(40),
                     new VisklyProperties.Asr(true, 96, false)));
-            context.register(Settings.class, HistoryStore.class, UpdateCheck.class);
+            context.register(Settings.class, HistoryStore.class, UpdateCheck.class,
+                    ModelStore.class, SpeechEngine.class);
             context.refresh();
 
+            // No model in the temporary home: the engine has to come up anyway, not ready.
+            assertThat(context.getBean(SpeechEngine.class).isReady()).isFalse();
+            assertThat(context.getBean(ModelStore.class).directory()).isEqualTo(home);
             assertThat(context.getBean(HistoryStore.class).file())
                     .isEqualTo(home.resolve(".viskly").resolve("history.db"));
         } finally {

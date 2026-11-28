@@ -32,12 +32,14 @@ import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 
-import com.viskly.asr.WhisperCppEngine;
+import com.viskly.asr.SpeechEngine;
 import com.viskly.history.Dictation;
 import com.viskly.history.HistoryStore;
 import com.viskly.hotkey.HotkeyListener;
 import com.viskly.hotkey.ModifierKey;
 import com.viskly.inject.TextInjector;
+import com.viskly.model.InstalledModel;
+import com.viskly.model.ModelCatalog;
 import com.viskly.model.ModelDownload;
 import com.viskly.model.ModelStore;
 import com.viskly.session.SessionEvents;
@@ -86,7 +88,9 @@ public class SettingsWindow {
 
     private final Settings settings;
     private final ModelStore models;
-    private final WhisperCppEngine engine;
+    private final SpeechEngine engine;
+    /** The file from disk being installed; deleted again if it turns out not to load. */
+    private volatile InstalledModel chosen;
     private final HistoryStore history;
     private final HotkeyListener hotkey;
     private final TextInjector injector;
@@ -116,7 +120,7 @@ public class SettingsWindow {
     private PermissionCard microphoneCard;
     private PermissionCard accessibilityCard;
 
-    public SettingsWindow(Settings settings, ModelStore models, WhisperCppEngine engine,
+    public SettingsWindow(Settings settings, ModelStore models, SpeechEngine engine,
                           HistoryStore history, HotkeyListener hotkey, TextInjector injector,
                           UpdateCheck updates) {
         this.settings = settings;
@@ -261,7 +265,8 @@ public class SettingsWindow {
         // A virtual thread, so a 574 MB transfer cannot block the event thread and the
         // window keeps repainting while it runs.
         Thread.ofVirtual().name("viskly-model-download").start(() ->
-                models.download(update -> SwingUtilities.invokeLater(() -> onProgress(update))));
+                models.download(ModelCatalog.DEFAULT_ID,
+                        update -> SwingUtilities.invokeLater(() -> onProgress(update))));
     }
 
     /**
@@ -289,8 +294,12 @@ public class SettingsWindow {
         downloadButton.setEnabled(false);
         chooseButton.setEnabled(false);
         modelCard.progress().indeterminate();
-        Thread.ofVirtual().name("viskly-model-install").start(() ->
-                models.install(source, update -> SwingUtilities.invokeLater(() -> onProgress(update))));
+        Thread.ofVirtual().name("viskly-model-install").start(() -> {
+            // Kept back until the copy is known, so DONE finds it when it is handled.
+            ModelDownload[] last = new ModelDownload[1];
+            chosen = models.install(source, update -> last[0] = update).orElse(null);
+            SwingUtilities.invokeLater(() -> onProgress(last[0]));
+        });
     }
 
     private void onProgress(ModelDownload update) {
@@ -315,7 +324,16 @@ public class SettingsWindow {
                 // it takes around five seconds, which on this thread would freeze the
                 // window on a full progress bar.
                 Thread.ofVirtual().name("viskly-model-load").start(() -> {
-                    engine.load();
+                    // The engine writes the choice to the settings itself, and only
+                    // once the model has loaded. A chosen file that does not load is
+                    // removed again, so it cannot come back at the next launch.
+                    InstalledModel file = chosen;
+                    chosen = null;
+                    if (file == null) {
+                        engine.switchTo(update.modelId());
+                    } else if (!engine.switchTo(file)) {
+                        models.delete(file);
+                    }
                     SwingUtilities.invokeLater(this::onModelLoaded);
                 });
             }
@@ -338,8 +356,13 @@ public class SettingsWindow {
 
     private void onModelLoaded() {
         modelCard.progress().value(1f);
-        modelCard.status(engine.isReady() ? "Ready" : "Downloaded, but it would not load", "");
         refresh();
+        // After refresh(), which resets the card: the reason is what the user needs to see.
+        modelCard.status(engine.isReady() ? "Ready"
+                : engine.lastFailure().map(SpeechEngine.LoadFailure::reason)
+                        .orElse("It would not load"), "");
+        downloadButton.setEnabled(true);
+        chooseButton.setEnabled(true);
     }
 
     private static String megabytes(long bytes) {
@@ -544,9 +567,11 @@ public class SettingsWindow {
                 ready ? "Ready" : present ? "On disk, but it did not load" : "Not installed yet",
                 ready ? Ink.OK : Ink.ACCENT);
         modelCard.path(models.path());
-        modelCard.installed(present);
-        downloadButton.setVisible(!present);
-        chooseButton.setVisible(!present);
+        // Keyed on whether a model works, not on whether a file exists: a file that
+        // would not load used to hide both buttons and leave no way out of this pane.
+        modelCard.installed(ready);
+        downloadButton.setVisible(!ready);
+        chooseButton.setVisible(!ready);
 
         if (historyList != null) {
             historyList.reload(history.recent(200));

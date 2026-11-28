@@ -1,27 +1,270 @@
 // Copyright (C) 2026 Karol Krawczyk
 // SPDX-License-Identifier: GPL-3.0-only
+
 package com.viskly.asr;
 
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.DisposableBean;
+import org.springframework.beans.factory.InitializingBean;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
+
+import com.viskly.config.VisklyProperties;
+import com.viskly.model.InstalledModel;
+import com.viskly.model.ModelStore;
 
 /**
  * The engine in use, whichever runtime that is. The session and the interface depend on
  * this and never on a concrete engine, so switching models does not reach them.
+ *
+ * <p>It owns the one model in memory. {@link #switchTo} replaces it without a restart and
+ * is the only way a model becomes the one in use; the choice is written to the settings
+ * after the load has succeeded, never before, so a file that will not load cannot come
+ * back at the next launch.
+ *
+ * <p><b>Threads.</b> {@link #switchTo}, {@link #reload} and startup block for as long as
+ * a model takes to load, a few seconds, and must not be called on the event thread.
+ * They may be called from any other, and at the same time as anything else here:
+ * <ul>
+ *   <li>a switch waits for a transcription in flight to finish, then holds everything else
+ *       off until it is over;</li>
+ *   <li>a transcription asked for during a switch waits for it and is done by whichever
+ *       model is in use afterwards, so a dictation released at that moment is not lost;</li>
+ *   <li>{@link #isReady} stays true during a switch, so the key still records;</li>
+ *   <li>two switches run one after the other, in the order they asked.</li>
+ * </ul>
  */
 @Component
-public class SpeechEngine {
+public class SpeechEngine implements InitializingBean, DisposableBean {
 
-    private final WhisperCppEngine whisper;
+    private static final Logger log = LoggerFactory.getLogger(SpeechEngine.class);
 
-    public SpeechEngine(WhisperCppEngine whisper) {
-        this.whisper = whisper;
+    /**
+     * Two models whose estimates add up to more than this are never in memory together:
+     * the old one is freed before the new one loads. Parakeet alone is 1.6 GB, and holding
+     * it beside large-v3-turbo for the length of a switch is how an 8 GB Mac starts
+     * swapping. Below it the new model loads first, so a failed load costs nothing; that
+     * is the case only between the small models.
+     */
+    static final int SIDE_BY_SIDE_MEGABYTES = 1024;
+
+    /** Turns a model on disk into a loaded engine. The seam the tests replace. */
+    @FunctionalInterface
+    public interface Loader {
+        TranscriptionEngine load(InstalledModel model) throws ModelLoadException;
     }
 
+    /**
+     * A model that would not load, and why, in a sentence fit for the settings window.
+     * Kept until a later load succeeds.
+     */
+    public record LoadFailure(InstalledModel model, String reason) {
+    }
+
+    private final ModelStore store;
+    private final Loader loader;
+    // Fair, so a switch queued behind a transcription is not overtaken by the next one.
+    private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock(true);
+    private final AtomicInteger switching = new AtomicInteger();
+
+    // Written under the write lock; volatile for the getters, which take no lock so the
+    // window never waits on a load to draw itself.
+    private volatile TranscriptionEngine engine;
+    private volatile InstalledModel active;
+    private volatile LoadFailure failure;
+
+    // Marked because of the second constructor, which tests use; see Settings.
+    @Autowired
+    public SpeechEngine(ModelStore store, VisklyProperties props) {
+        this(store, model -> switch (model.runtime()) {
+            case WHISPER_CPP -> WhisperCppEngine.load(model.location(), props);
+            case SHERPA_ONNX -> SherpaOnnxEngine.load(model, props.effectiveThreads());
+        });
+    }
+
+    public SpeechEngine(ModelStore store, Loader loader) {
+        this.store = store;
+        this.loader = loader;
+    }
+
+    /**
+     * Loads the model the settings name, if it is on disk. Missing is not an error here: a
+     * fresh install has no model yet, and dying at startup would leave the user with an
+     * application that shows nothing at all and explains nothing. The settings window
+     * offers the download instead.
+     */
+    @Override
+    public void afterPropertiesSet() {
+        if (!reload()) {
+            log.warn("No model loaded: dictation stays off until one is downloaded or chosen");
+        }
+    }
+
+    /**
+     * True when a dictation can be taken: a model is loaded, or one is being loaded right
+     * now and the recording will wait for it.
+     */
     public boolean isReady() {
-        return whisper.isReady();
+        return engine != null || switching.get() > 0;
     }
 
+    /** True while a model is being loaded; for the window to show that it is busy. */
+    public boolean isSwitching() {
+        return switching.get() > 0;
+    }
+
+    /** What is in memory, for the interface. Empty when nothing is. */
+    public Optional<InstalledModel> activeModel() {
+        return Optional.ofNullable(active);
+    }
+
+    /** Why the last attempt to load a model failed; empty once a load has succeeded since. */
+    public Optional<LoadFailure> lastFailure() {
+        return Optional.ofNullable(failure);
+    }
+
+    /** @return the recognised text; empty when nothing was recognised or no model is loaded */
     public String transcribe(float[] samples, TranscriptionEngine.Request request) {
-        return whisper.transcribe(samples, request);
+        lock.readLock().lock();
+        try {
+            TranscriptionEngine current = engine;
+            return current == null ? "" : current.transcribe(samples, request);
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    /**
+     * Loads the model with this catalogue id and makes it the one in use.
+     *
+     * @return false when it is not installed or did not load; see {@link #lastFailure}
+     */
+    public boolean switchTo(String id) {
+        Optional<InstalledModel> model = store.installed(id);
+        if (model.isEmpty()) {
+            log.warn("Model {} is not installed, staying with {}", id, name(active));
+            return false;
+        }
+        return switchTo(model.get());
+    }
+
+    /**
+     * Loads a model and makes it the one in use, from the next dictation on and at the
+     * next launch. Blocking; see the class comment for what may run beside it.
+     *
+     * <p>If it does not load, the model that was in use stays in use, the settings are not
+     * touched, and {@link #lastFailure} says why. When the two together would be too much
+     * memory the old one has been freed by then and is loaded again, which takes as long
+     * as loading it did the first time.
+     *
+     * @return true when {@code next} is now the model in use
+     */
+    public boolean switchTo(InstalledModel next) {
+        switching.incrementAndGet();
+        lock.writeLock().lock();
+        try {
+            InstalledModel previous = active;
+            TranscriptionEngine old = engine;
+            if (old != null && previous != null && previous.location().equals(next.location())) {
+                return true;
+            }
+            boolean freeFirst = old != null
+                    && previous.ramMegabytes() + next.ramMegabytes() > SIDE_BY_SIDE_MEGABYTES;
+            if (freeFirst) {
+                release(old, previous);
+            }
+
+            TranscriptionEngine loaded;
+            try {
+                loaded = load(next);
+            } catch (ModelLoadException e) {
+                failure = new LoadFailure(next, e.getMessage());
+                log.error("Could not load {} from {}: {}", next.name(), next.location(), e.getMessage());
+                if (freeFirst) {
+                    restore(previous);
+                }
+                return false;
+            }
+            if (old != null && !freeFirst) {
+                release(old, previous);
+            }
+            engine = loaded;
+            active = next;
+            failure = null;
+            store.activated(next);
+            return true;
+        } finally {
+            lock.writeLock().unlock();
+            switching.decrementAndGet();
+        }
+    }
+
+    /**
+     * Loads the model the settings name when nothing is loaded: at startup, and after a
+     * download or a repair of its file. A model that is loaded is left alone.
+     *
+     * @return true when a model is in use afterwards
+     */
+    public boolean reload() {
+        if (engine != null) {
+            return true;
+        }
+        Optional<InstalledModel> selected = store.selected();
+        return selected.isPresent() && switchTo(selected.get());
+    }
+
+    private TranscriptionEngine load(InstalledModel model) throws ModelLoadException {
+        try {
+            return loader.load(model);
+        } catch (RuntimeException | LinkageError e) {
+            // The engines catch these themselves. This is for the one that does not: a
+            // model failing to load must never be what stops the application starting.
+            throw new ModelLoadException("The speech runtime could not start: " + e, e);
+        }
+    }
+
+    private void release(TranscriptionEngine old, InstalledModel model) {
+        engine = null;
+        active = null;
+        store.activated(null);
+        try {
+            old.close();
+        } catch (RuntimeException | LinkageError e) {
+            log.warn("Closing {} failed", name(model), e);
+        }
+    }
+
+    /** After a failed switch that had to free the working model first. */
+    private void restore(InstalledModel previous) {
+        try {
+            engine = load(previous);
+            active = previous;
+            store.activated(previous);
+            log.info("Back on {}", previous.name());
+        } catch (ModelLoadException e) {
+            log.error("Could not load {} again either: {}", previous.name(), e.getMessage());
+        }
+    }
+
+    private static String name(InstalledModel model) {
+        return model == null ? "no model" : model.name();
+    }
+
+    /** Waits for a transcription in flight: freeing a model under a native call crashes. */
+    @Override
+    public void destroy() {
+        lock.writeLock().lock();
+        try {
+            if (engine != null) {
+                release(engine, active);
+            }
+        } finally {
+            lock.writeLock().unlock();
+        }
     }
 }
