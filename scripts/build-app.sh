@@ -282,6 +282,14 @@ MODULES="$("${JAVA}" --list-modules | cut -d'@' -f1 | grep -vE '^jdk\.(jlink|jpa
 #     otherwise attach to this JVM and run code with its Accessibility and microphone
 #     consents. It also means jcmd and jstack cannot reach a packaged build;
 #     debug with mvn spring-boot:run.
+#   UseSerialGC, Xms16m: the memory this application uses is the model, which is native;
+#     the Java heap holds a few tens of megabytes. Left to itself the JVM sizes the heap
+#     for a server: a 512 MB initial heap on a 32 GB Mac, under G1 with its worker threads
+#     and remembered sets. Measured on the dictation path (docs/performance.md), the JVM's
+#     own share of the footprint was 96 MB so and 66 MB with these two, before and after a
+#     model was loaded, and the gap widens with use because a young generation sized for
+#     512 MB is dirtied before it is first collected. Xms is where the heap starts, not a
+#     limit: it grows when something needs it.
 # $APPDIR stays literal here: the launcher expands it to Contents/app at every start.
 # shellcheck disable=SC2016
 "${JPACKAGE}" \
@@ -296,6 +304,8 @@ MODULES="$("${JAVA}" --list-modules | cut -d'@' -f1 | grep -vE '^jdk\.(jlink|jpa
   --java-options "--enable-native-access=ALL-UNNAMED" \
   --java-options "-Dapple.awt.UIElement=true" \
   --java-options "-Xss4m" \
+  --java-options "-XX:+UseSerialGC" \
+  --java-options "-Xms16m" \
   --java-options '-Dio.github.givimad.whisperjni.libdir=$APPDIR/natives' \
   --java-options '-Dorg.sqlite.lib.path=$APPDIR/natives' \
   --java-options "-Dorg.sqlite.lib.name=libsqlitejdbc.dylib" \

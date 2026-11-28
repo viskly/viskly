@@ -66,8 +66,12 @@ public final class SherpaOnnxEngine implements TranscriptionEngine {
      *                            is not there, as on a platform no natives are shipped for
      */
     public static SherpaOnnxEngine load(InstalledModel model, int threads) throws ModelLoadException {
+        return loadWithThreads(model, Math.clamp(threads, 1, MAX_THREADS));
+    }
+
+    /** Exactly this many threads, for the measurement that {@link #MAX_THREADS} rests on. */
+    static SherpaOnnxEngine loadWithThreads(InstalledModel model, int used) throws ModelLoadException {
         Path dir = model.location();
-        int used = Math.clamp(threads, 1, MAX_THREADS);
         try {
             // Before any sherpa-onnx class is touched, so an incomplete folder is reported
             // as that even where the runtime itself is not available.

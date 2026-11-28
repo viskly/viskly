@@ -99,6 +99,7 @@ class SpeechEngineTest {
     void startingWithNoModelIsQuietAndNotReady() {
         engine.afterPropertiesSet();
 
+        assertThat(engine.isStarting()).as("nothing to wait for").isFalse();
         assertThat(engine.isReady()).isFalse();
         assertThat(engine.activeModel()).isEmpty();
         assertThat(engine.lastFailure()).isEmpty();
@@ -107,10 +108,11 @@ class SpeechEngineTest {
     }
 
     @Test
-    void startingLoadsWhatTheSettingsNameWithoutRewritingThem() throws IOException {
+    void startingLoadsWhatTheSettingsNameWithoutRewritingThem() throws Exception {
         model("a", 100);
 
         engine.afterPropertiesSet();
+        engine.awaitStartup();
 
         assertThat(engine.isReady()).isTrue();
         assertThat(engine.activeModel().orElseThrow().location()).isEqualTo(models.resolve("ggml-a.bin"));
@@ -119,12 +121,14 @@ class SpeechEngineTest {
     }
 
     @Test
-    void aModelThatWillNotLoadAtStartupLeavesAReasonAndARunningApplication() throws IOException {
+    void aModelThatWillNotLoadAtStartupLeavesAReasonAndARunningApplication() throws Exception {
         model("a", 100);
         broken.add("ggml-a.bin");
 
         engine.afterPropertiesSet();
+        engine.awaitStartup();
 
+        assertThat(engine.isStarting()).isFalse();
         assertThat(engine.isReady()).isFalse();
         assertThat(engine.lastFailure().orElseThrow().reason()).isEqualTo("ggml-a.bin is damaged.");
         assertThat(engine.lastFailure().orElseThrow().model().location()).isEqualTo(models.resolve("ggml-a.bin"));
@@ -238,7 +242,7 @@ class SpeechEngineTest {
     }
 
     @Test
-    void aLoaderThatBlowsUpDoesNotTakeTheCallerWithIt() throws IOException {
+    void aLoaderThatBlowsUpDoesNotTakeTheCallerWithIt() throws Exception {
         InstalledModel a = model("a", 100);
         SpeechEngine fragile = new SpeechEngine(store, model -> {
             throw new UnsatisfiedLinkError("no sherpa-onnx-jni in java.library.path");
@@ -246,7 +250,9 @@ class SpeechEngineTest {
 
         assertThat(fragile.switchTo(a)).isFalse();
         fragile.afterPropertiesSet();
+        fragile.awaitStartup();
 
+        assertThat(fragile.isStarting()).isFalse();
         assertThat(fragile.isReady()).isFalse();
         assertThat(fragile.lastFailure().orElseThrow().reason()).contains("could not start");
     }
@@ -283,6 +289,107 @@ class SpeechEngineTest {
         assertThat(switched.get(5, TimeUnit.SECONDS)).isTrue();
         assertThat(heard.get(5, TimeUnit.SECONDS)).isEqualTo("heard by b");
         assertThat(slow.isSwitching()).isFalse();
+    }
+
+    // ---------- the load at startup, which nothing waits for ----------
+
+    /** An engine whose loader stops inside the load until the test lets it go on. */
+    private final class Held {
+        final CountDownLatch loading = new CountDownLatch(1);
+        final CountDownLatch finish = new CountDownLatch(1);
+        final SpeechEngine engine = new SpeechEngine(store, model -> {
+            loading.countDown();
+            try {
+                finish.await();
+            } catch (InterruptedException e) {
+                throw new ModelLoadException("interrupted");
+            }
+            return load(model);
+        });
+    }
+
+    @Test
+    void startupDoesNotWaitForTheModelAndRefusesDictationUntilItIsThere() throws Exception {
+        model("a", 100);
+        Held held = new Held();
+        List<String> seen = new ArrayList<>();
+        held.engine.onChange(() -> {
+            synchronized (seen) {
+                seen.add(held.engine.isStarting() ? "starting" : held.engine.isReady() ? "ready" : "off");
+            }
+        });
+
+        held.engine.afterPropertiesSet(); // returns while the loader is still held
+
+        assertThat(held.loading.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(held.engine.isStarting()).isTrue();
+        assertThat(held.engine.isSwitching()).as("the window shows it is busy").isTrue();
+        assertThat(held.engine.isReady()).as("a press now is refused, not recorded").isFalse();
+        assertThat(held.engine.activeModel()).isEmpty();
+
+        held.finish.countDown();
+        held.engine.awaitStartup();
+
+        assertThat(held.engine.isStarting()).isFalse();
+        assertThat(held.engine.isSwitching()).isFalse();
+        assertThat(held.engine.isReady()).isTrue();
+        assertThat(held.engine.transcribe(AUDIO, REQUEST)).isEqualTo("heard by ggml-a.bin");
+        synchronized (seen) {
+            assertThat(seen).as("whoever shows the state is told when it is over").last().isEqualTo("ready");
+        }
+    }
+
+    @Test
+    void aSwitchAskedForDuringTheStartupLoadStillRecordsOnceThatLoadIsOver() throws Exception {
+        model("a", 100);
+        InstalledModel b = model("b", 100);
+        Held held = new Held();
+        held.engine.afterPropertiesSet();
+        assertThat(held.loading.await(5, TimeUnit.SECONDS)).isTrue();
+
+        CompletableFuture<Boolean> switched = CompletableFuture.supplyAsync(() -> held.engine.switchTo(b));
+        Thread.sleep(50);
+        assertThat(held.engine.isReady()).as("still the startup load").isFalse();
+        held.finish.countDown();
+
+        assertThat(switched.get(5, TimeUnit.SECONDS)).isTrue();
+        held.engine.awaitStartup();
+        assertThat(held.engine.activeModel()).contains(b);
+        assertThat(held.engine.isReady()).isTrue();
+    }
+
+    @Test
+    void quittingDuringTheStartupLoadWaitsForItAndFreesWhatItLoaded() throws Exception {
+        model("a", 100);
+        Held held = new Held();
+        held.engine.afterPropertiesSet();
+        assertThat(held.loading.await(5, TimeUnit.SECONDS)).isTrue();
+
+        CompletableFuture<Void> quit = CompletableFuture.runAsync(held.engine::destroy);
+        Thread.sleep(100);
+        assertThat(quit).as("the model is not freed under the call that is loading it").isNotDone();
+
+        held.finish.countDown();
+        quit.get(5, TimeUnit.SECONDS);
+        held.engine.awaitStartup();
+
+        assertThat(events).containsExactly("load ggml-a.bin", "close ggml-a.bin");
+        assertThat(held.engine.isReady()).isFalse();
+        assertThat(held.engine.isStarting()).isFalse();
+    }
+
+    @Test
+    void nothingIsLoadedOnceTheEngineHasBeenShutDown() throws Exception {
+        InstalledModel a = model("a", 100);
+        engine.destroy();
+
+        // The startup thread reaching the lock after the application began to quit.
+        engine.afterPropertiesSet();
+        engine.awaitStartup();
+        assertThat(engine.switchTo(a)).isFalse();
+
+        assertThat(events).as("no native load in a process that is going away").isEmpty();
+        assertThat(engine.isReady()).isFalse();
     }
 
     @Test
