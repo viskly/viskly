@@ -22,7 +22,10 @@ viskly:
   model-path: ${user.home}/.viskly/models/ggml-large-v3-turbo-q5_0.bin
   # Recognition language, ISO-639-1. This one is content, not a leftover.
   language: pl
-  # 0 = half the available cores; taking all of them does not pay off on Apple Silicon
+  # 0 = half the available cores. On Apple Silicon the number makes no measurable
+  # difference to whisper.cpp, 2 to 8 threads decode in the same time because Metal does
+  # the work (docs/performance.md); it matters where the processor does. sherpa-onnx never
+  # takes more than four, whatever is set here.
   threads: 0
 
   hotkey:

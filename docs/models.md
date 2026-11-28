@@ -86,6 +86,10 @@ What it shows, with that in mind:
 - **Past 30 seconds nothing is lost.** The 43-second passages came back whole from every
   model, at the same error rate as the short sentences or better.
 
+Startup time, memory at rest, the time from key release to paste and the effect of the
+number of threads are measured separately, on the application's own dictation path, in
+[performance.md](performance.md).
+
 ### Running it yourself
 
 ```bash
