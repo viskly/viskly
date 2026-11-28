@@ -308,6 +308,15 @@ public class RecordingIndicator implements SmartLifecycle {
 
         /** @param resized called on the event thread when a caption left by itself */
         Meter(AudioLevel source, Runnable resized) {
+            this(source, resized, true);
+        }
+
+        /**
+         * @param selfDriven false in tests that count frames by calling {@link #tick()}:
+         *                   the timer still starts and stops, but a frame of its own in
+         *                   between two counted ones would make the count wrong
+         */
+        Meter(AudioLevel source, Runnable resized, boolean selfDriven) {
             this.source = source;
             this.resized = resized;
             // Opaque: it was the lack of this that caused the flicker.
@@ -315,7 +324,11 @@ public class RecordingIndicator implements SmartLifecycle {
             setBackground(PILL);
             // 30 frames per second: smooth to the eye, and 18 rectangles cost nothing
             // even when the model is about to take half the cores.
-            this.clock = new Timer(33, e -> tick());
+            this.clock = new Timer(33, e -> {
+                if (selfDriven) {
+                    tick();
+                }
+            });
         }
 
         void tick() {

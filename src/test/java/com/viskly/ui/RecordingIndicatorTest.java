@@ -28,7 +28,7 @@ class RecordingIndicatorTest {
 
     private final AtomicInteger resizes = new AtomicInteger();
     private float level = 0.8f;
-    private final Meter meter = new Meter(() -> level, resizes::incrementAndGet);
+    private final Meter meter = new Meter(() -> level, resizes::incrementAndGet, false);
 
     @Test
     void thePillIsOnlyAsWideAsTheBarsUntilItHasSomethingToSay() {
