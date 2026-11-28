@@ -425,12 +425,212 @@ class ModelStoreTest {
         assertThat(elsewhere).exists();
     }
 
+    // ------------------------------------------------------------------ never over a file that is there
+
+    @Test
+    void aFileFromDiskNeverReplacesAnInstalledModelOfTheSameName() throws IOException {
+        Files.createDirectories(models);
+        Path installed = ggml(models.resolve("ggml-small-q5_1.bin"));
+        byte[] verified = Files.readAllBytes(installed);
+        // The same name, picked from somewhere else, and not the same file: a truncated
+        // download, or another model altogether.
+        Path source = ggml(home.resolve("Downloads").resolve("ggml-small-q5_1.bin"), 12_000_000);
+
+        InstalledModel copy = store.install(source, update -> { }).orElseThrow();
+
+        assertThat(Files.readAllBytes(installed)).as("the model that was there").isEqualTo(verified);
+        assertThat(copy.location()).isEqualTo(models.resolve("ggml-small-q5_1-2.bin"));
+        assertThat(Files.size(copy.location())).isEqualTo(12_000_000);
+        assertThat(store.installed()).extracting(InstalledModel::name)
+                .containsExactly("ggml-small-q5_1-2.bin", "ggml-small-q5_1.bin");
+
+        // What the caller does when the copy will not load: only the copy goes.
+        assertThat(store.delete(copy)).isTrue();
+        assertThat(Files.readAllBytes(installed)).isEqualTo(verified);
+    }
+
+    @Test
+    void aFileFromDiskNeverOverwritesTheModelInUse() throws IOException {
+        Files.createDirectories(models);
+        InstalledModel active = store.install(ggml(home.resolve("first").resolve("ggml-mine.bin")),
+                update -> { }).orElseThrow();
+        store.activated(active);
+        byte[] inUse = Files.readAllBytes(active.location());
+        Path source = ggml(home.resolve("second").resolve("ggml-mine.bin"), 12_000_000);
+
+        InstalledModel copy = store.install(source, update -> { }).orElseThrow();
+
+        assertThat(Files.readAllBytes(active.location())).as("what the engine has open").isEqualTo(inUse);
+        assertThat(copy.location()).as("a different location, so switching to it really loads it")
+                .isNotEqualTo(active.location());
+        assertThat(store.isActive(copy)).isFalse();
+    }
+
+    @Test
+    void aUserFileNeverTakesTheNameOfACatalogueFile() throws IOException {
+        download(SINGLE);
+        Path source = ggml(home.resolve("Downloads").resolve("ggml-tiny.bin"));
+
+        InstalledModel copy = store.install(source, update -> { }).orElseThrow();
+
+        assertThat(Files.readAllBytes(models.resolve("ggml-tiny.bin"))).isEqualTo(tiny);
+        assertThat(store.isInstalled(SINGLE)).isTrue();
+        assertThat(copy.custom()).isTrue();
+        assertThat(copy.location()).isEqualTo(models.resolve("ggml-tiny-2.bin"));
+    }
+
+    @Test
+    void aUserFileDoesNotTakeACatalogueNameEvenWhileThatModelIsNotInstalled() throws IOException {
+        // Under that name the next download would take it for an unfinished transfer of the
+        // catalogue file and continue it, which destroys it.
+        Path source = ggml(home.resolve("Downloads").resolve("ggml-tiny.bin"));
+
+        InstalledModel copy = store.install(source, update -> { }).orElseThrow();
+
+        assertThat(copy.location()).isEqualTo(models.resolve("ggml-tiny-2.bin"));
+        assertThat(models.resolve("ggml-tiny.bin")).doesNotExist();
+        assertThat(download(SINGLE).getLast().state()).isEqualTo(State.DONE);
+        assertThat(Files.size(copy.location())).as("and the download left it alone").isEqualTo(11_000_000);
+    }
+
+    @Test
+    void pickingAFileThatIsAlreadyInTheModelsFolderCopiesNothing() throws IOException {
+        Files.createDirectories(models);
+        Path there = ggml(models.resolve("ggml-mine.bin"));
+
+        InstalledModel again = store.install(there, update -> { }).orElseThrow();
+
+        assertThat(again.location()).isEqualTo(there);
+        assertThat(store.installed()).hasSize(1);
+        try (var files = Files.list(models)) {
+            assertThat(files).containsExactly(there);
+        }
+    }
+
+    @Test
+    void whatAnInterruptedCopyLeftBehindIsNeverListedAndGoesAtTheNextInstall() throws IOException {
+        Files.createDirectories(models);
+        // What a crash in the middle of a copy leaves: the start of a model, not under a
+        // name that is offered as one.
+        Path leftover = models.resolve("ggml-big.bin.incoming");
+        Files.write(leftover, new byte[1000]);
+
+        assertThat(store.installed()).isEmpty();
+
+        store.install(ggml(home.resolve("Downloads").resolve("ggml-mine.bin")), update -> { }).orElseThrow();
+
+        assertThat(leftover).doesNotExist();
+        assertThat(store.installed()).extracting(InstalledModel::name).containsExactly("ggml-mine.bin");
+        try (var files = Files.list(models)) {
+            assertThat(files).as("no temporary file stays").containsExactly(models.resolve("ggml-mine.bin"));
+        }
+    }
+
+    // ------------------------------------------------------------------ the download, once more
+
+    @Test
+    void aCompleteAndValidPartIsAdoptedWithoutAskingTheServer() throws IOException {
+        // The application was quit during "Checking the file": everything had arrived.
+        Files.createDirectories(models);
+        Files.write(models.resolve("ggml-tiny.bin.part"), tiny);
+
+        List<ModelDownload> progress = download(SINGLE);
+
+        assertThat(progress.getLast().state()).isEqualTo(State.DONE);
+        assertThat(requests).as("nothing was fetched").isEmpty();
+        assertThat(Files.readAllBytes(models.resolve("ggml-tiny.bin"))).isEqualTo(tiny);
+        assertThat(models.resolve("ggml-tiny.bin.part")).doesNotExist();
+    }
+
+    @Test
+    void aServerThatSendsMoreThanTheFileHoldsIsStoppedAtTheExpectedSize() {
+        byte[] endless = Arrays.copyOf(tiny, tiny.length + 9_000_000);
+        served.put("/ggml-tiny.bin", endless);
+
+        List<ModelDownload> progress = download(SINGLE);
+
+        assertThat(progress.getLast().state()).isEqualTo(State.FAILED);
+        assertThat(progress.getLast().message()).contains("more than");
+        assertThat(progress).allSatisfy(update ->
+                assertThat(update.received()).as("never past the size of the model").isLessThanOrEqualTo(tiny.length));
+        assertThat(models.resolve("ggml-tiny.bin.part")).doesNotExist();
+        assertThat(store.isInstalled(SINGLE)).isFalse();
+    }
+
+    @Test
+    void aPageInsteadOfTheModelIsNotKeptAsTheStartOfADownload() {
+        // What a network that wants a sign-in first answers with: 200, and a few bytes.
+        served.put("/ggml-tiny.bin", "<html>Sign in to continue</html>".getBytes(StandardCharsets.UTF_8));
+
+        List<ModelDownload> progress = download(SINGLE);
+
+        assertThat(progress.getLast().state()).isEqualTo(State.FAILED);
+        assertThat(models.resolve("ggml-tiny.bin.part")).doesNotExist();
+
+        served.put("/ggml-tiny.bin", tiny);
+        requests.clear();
+        assertThat(download(SINGLE).getLast().state()).isEqualTo(State.DONE);
+        assertThat(requests).as("from the beginning, not resumed from the page").containsExactly("/ggml-tiny.bin");
+    }
+
+    @Test
+    void cancellingWhileAFileIsCheckedStopsBeforeTheNextFileAndKeepsWhatArrived() {
+        List<ModelDownload> progress = new ArrayList<>();
+        store.download(MULTI, update -> {
+            progress.add(update);
+            if (update.state() == State.VERIFYING) {
+                store.cancel();
+            }
+        });
+
+        assertThat(progress.getLast().state()).isEqualTo(State.IDLE);
+        assertThat(requests).as("the second file was never asked for").containsExactly("/encoder.onnx");
+        assertThat(store.isInstalled(MULTI)).isFalse();
+
+        requests.clear();
+        assertThat(download(MULTI).getLast().state()).isEqualTo(State.DONE);
+        assertThat(requests).as("the first file was whole and is not fetched again").containsExactly("/tokens.txt");
+    }
+
+    @Test
+    void aModelCannotBeDeletedWhileItIsBeingDownloaded() {
+        List<Boolean> deleted = new ArrayList<>();
+        List<ModelDownload> progress = new ArrayList<>();
+        store.download(MULTI, update -> {
+            progress.add(update);
+            // Between the files as well as during one: the first is on disk by then.
+            deleted.add(store.delete(MULTI));
+        });
+
+        assertThat(deleted).isNotEmpty().containsOnly(false);
+        assertThat(progress.getLast().state()).isEqualTo(State.DONE);
+        assertThat(store.isInstalled(MULTI)).as("\"Downloaded\" means the files are there").isTrue();
+        assertThat(store.delete(MULTI)).as("and afterwards it can go").isTrue();
+    }
+
+    @Test
+    void aModelCannotBeDeletedWhileTheEngineIsLoadingIt() {
+        download(SINGLE);
+        InstalledModel model = store.installed(SINGLE).orElseThrow();
+
+        store.loading(model);
+        assertThat(store.delete(SINGLE)).isFalse();
+        assertThat(store.delete(model)).isFalse();
+
+        store.loading(null);
+        assertThat(store.delete(SINGLE)).isTrue();
+    }
+
     /** A sparse file with the ggml magic number: enough for install() to accept it. */
     private static Path ggml(Path path) throws IOException {
+        return ggml(path, 11_000_000);
+    }
+
+    private static Path ggml(Path path, long length) throws IOException {
         Files.createDirectories(path.getParent());
         try (RandomAccessFile file = new RandomAccessFile(path.toFile(), "rw")) {
             file.write("lmgg".getBytes(StandardCharsets.US_ASCII));
-            file.setLength(11_000_000);
+            file.setLength(length);
         }
         return path;
     }

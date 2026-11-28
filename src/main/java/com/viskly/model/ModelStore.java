@@ -10,7 +10,9 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
@@ -48,7 +50,9 @@ import com.viskly.settings.Settings;
  *
  * <p>Where things live: a model of one file sits directly in the models folder under its
  * own name, which is where the first release put large-v3-turbo and where a file chosen
- * from disk is copied. A model of several files gets a folder named after its id.
+ * from disk is copied. A model of several files gets a folder named after its id. A
+ * download in progress is {@code <file>.part}, a copy from disk in progress
+ * {@code <file>.incoming}; neither is ever listed as a model.
  *
  * <p>This class never loads a model and never decides which one is in use. A download or
  * an installed file changes nothing until {@code SpeechEngine.switchTo} has loaded it, and
@@ -67,6 +71,12 @@ public class ModelStore {
     private static final long MIN_GGML_BYTES = 10_000_000L;
     /** No byte for this long means the connection is dead, even if the socket says not. */
     private static final Duration STALL = Duration.ofSeconds(60);
+    /**
+     * What a copy from disk is called until it is whole. Not {@code .bin}, so a copy the
+     * application died in the middle of is never offered as a model, and not {@code .part},
+     * which is a download to be continued.
+     */
+    private static final String INCOMING = ".incoming";
 
     private final Path directory;
     private final Settings settings;
@@ -74,8 +84,14 @@ public class ModelStore {
     /** One transfer at a time: they share the cancel flag, and the line they come down. */
     private final AtomicBoolean busy = new AtomicBoolean();
     private volatile boolean cancelled;
+    /** The catalogue id being downloaded right now, null for none. It cannot be deleted. */
+    private volatile String downloading;
+    /** What the engine is reading into memory right now; see {@link #loading}. */
+    private volatile Path loading;
     /** What the engine has in memory right now; see {@link #activated}. */
     private volatile Path active;
+    /** One copy from disk at a time, so each can clear away what an interrupted one left. */
+    private final Object installing = new Object();
 
     // Marked because of the second constructor, which tests use; see Settings.
     @Autowired
@@ -267,6 +283,15 @@ public class ModelStore {
         settings.save();
     }
 
+    /**
+     * Called by the engine around a load: the model it is about to read, then {@code null}
+     * when it has loaded or failed. Until then the model is not {@link #isActive active},
+     * and deleting its files under the load would fail it for no reason anyone could see.
+     */
+    public void loading(InstalledModel model) {
+        loading = model == null ? null : model.location();
+    }
+
     /** Whether this is the model the engine has loaded. It cannot be deleted while it is. */
     public boolean isActive(InstalledModel model) {
         return model.location().equals(active);
@@ -277,11 +302,16 @@ public class ModelStore {
     /**
      * Removes a catalogue model, or what an unfinished download of it left behind.
      *
-     * @return false when it is the model in use, or there was nothing to remove
+     * <p>Refused while that model is being downloaded: between two files of a model the
+     * first is already on disk, and removing it there let the download carry on and end
+     * with "Downloaded" over a folder with a file missing. Cancel first, then delete.
+     *
+     * @return false when it is the model in use, is being downloaded or loaded right now,
+     *         or there was nothing to remove
      */
     public boolean delete(String id) {
         ModelSpec spec = spec(id).orElse(null);
-        if (spec == null || location(spec).equals(active)) {
+        if (spec == null || inUse(location(spec)) || id.equals(downloading)) {
             return false;
         }
         boolean removed = false;
@@ -308,7 +338,7 @@ public class ModelStore {
             return delete(model.id());
         }
         Path file = model.location().toAbsolutePath().normalize();
-        if (isActive(model) || !directory.equals(file.getParent())) {
+        if (inUse(model.location()) || !directory.equals(file.getParent())) {
             return false;
         }
         boolean removed = remove(file);
@@ -316,6 +346,11 @@ public class ModelStore {
             log.info("Model {} removed", file);
         }
         return removed;
+    }
+
+    /** In memory, or on its way there. */
+    private boolean inUse(Path location) {
+        return location.equals(active) || location.equals(loading);
     }
 
     private boolean remove(Path path) {
@@ -357,6 +392,7 @@ public class ModelStore {
             return;
         }
         cancelled = false;
+        downloading = id;
 
         // HTTP/1.1 on purpose: an HTTP/2 stream through a middlebox that does not close it
         // cleanly shows up as a reset at the very end of the transfer, which is exactly the
@@ -368,9 +404,20 @@ public class ModelStore {
                 .build()) {
             long done = 0;
             for (ModelFile file : spec.files()) {
+                if (cancelled) {
+                    // Also between two files: the next request must not go out after a
+                    // cancel that arrived while the previous file was being checked.
+                    progress.accept(new ModelDownload(id, done, total, ModelDownload.State.IDLE, "Cancelled"));
+                    return;
+                }
                 Path target = target(spec, file);
                 Files.createDirectories(target.getParent());
-                if (!matches(target, file) && !fetchFile(client, spec, file, target, done, progress)) {
+                Check there = check(target, file);
+                if (there == Check.CANCELLED) {
+                    progress.accept(new ModelDownload(id, done, total, ModelDownload.State.IDLE, "Cancelled"));
+                    return;
+                }
+                if (there != Check.MATCH && !fetchFile(client, spec, file, target, done, progress)) {
                     return;
                 }
                 done += file.bytes();
@@ -382,6 +429,7 @@ public class ModelStore {
             progress.accept(new ModelDownload(id, 0, total, ModelDownload.State.FAILED,
                     e.getClass().getSimpleName() + ": " + e.getMessage()));
         } finally {
+            downloading = null;
             busy.set(false);
         }
     }
@@ -396,6 +444,27 @@ public class ModelStore {
         long existing = sizeOf(target);
         if (existing > 0 && existing < file.bytes() && !Files.exists(part)) {
             Files.move(target, part);
+        }
+        if (sizeOf(part) == file.bytes()) {
+            // Everything had arrived and the application was quit before, or while, the
+            // file was checked. Asking the server to resume from the last byte gets a 416,
+            // and that used to throw the whole file away and fetch it again.
+            progress.accept(new ModelDownload(spec.id(), done + file.bytes(), spec.downloadBytes(),
+                    ModelDownload.State.VERIFYING, "Checking the file"));
+            switch (check(part, file)) {
+                case MATCH -> {
+                    Files.move(part, target, StandardCopyOption.REPLACE_EXISTING);
+                    log.info("{} was already downloaded, only the check was missing", file.name());
+                    return true;
+                }
+                case CANCELLED -> {
+                    progress.accept(new ModelDownload(spec.id(), done, spec.downloadBytes(),
+                            ModelDownload.State.IDLE, "Cancelled"));
+                    return false;
+                }
+                // Complete and wrong: nothing to resume, start it over.
+                case MISMATCH -> Files.deleteIfExists(part);
+            }
         }
         for (int attempt = 1; attempt <= 2; attempt++) {
             Fetch result = fetch(client, spec, file, target, part, done, progress);
@@ -450,10 +519,24 @@ public class ModelStore {
         }
         if (!resumed) {
             have = 0; // server ignored the Range header, start over
+            long announced = response.headers().firstValueAsLong("Content-Length").orElse(-1);
+            if (announced >= 0 && announced < file.bytes()) {
+                // 200 and something shorter than the model: the sign-in page of a hotel
+                // or train network, typically. Kept as a .part it was the start of the
+                // model as far as the next attempt could tell, and resuming from it could
+                // only fail. Nothing is written, so a real .part survives this.
+                response.body().close();
+                log.warn("{} answered with {} bytes where the file has {}", file.url(), announced, file.bytes());
+                progress.accept(new ModelDownload(id, done, total, ModelDownload.State.FAILED,
+                        "The server sent something else than the model. If this network asks you "
+                                + "to sign in first, do that and try again."));
+                return Fetch.STOPPED;
+            }
         }
 
         AtomicLong lastByte = new AtomicLong(System.nanoTime());
         AtomicBoolean stalled = new AtomicBoolean();
+        boolean tooMuch = false;
 
         try (InputStream in = response.body();
              var out = Files.newOutputStream(part,
@@ -490,6 +573,12 @@ public class ModelStore {
                                 ModelDownload.State.IDLE, "Cancelled"));
                         return Fetch.STOPPED;
                     }
+                    if (received + read > file.bytes()) {
+                        // The file is one known file of one known size. Whatever this is,
+                        // it is not that, and there is no reason to fill the disk with it.
+                        tooMuch = true;
+                        break;
+                    }
                     out.write(buffer, 0, read);
                     received += read;
                     // Reporting every chunk would repaint the window thousands of times a
@@ -510,11 +599,27 @@ public class ModelStore {
                     : "The transfer ended with an error, checking what is on disk anyway", e);
         }
 
+        if (tooMuch) {
+            Files.deleteIfExists(part);
+            log.warn("{} sent more than the {} bytes of {}", file.url(), file.bytes(), file.name());
+            progress.accept(new ModelDownload(id, done, total, ModelDownload.State.FAILED,
+                    "The server sent more than the file holds. What arrived has been removed. Try again."));
+            return Fetch.STOPPED;
+        }
+
         long size = Files.size(part);
         progress.accept(new ModelDownload(id, done + Math.min(size, file.bytes()), total,
                 ModelDownload.State.VERIFYING, "Checking the file"));
 
-        if (!matches(part, file)) {
+        Check arrived = check(part, file);
+        if (arrived == Check.CANCELLED) {
+            // The file stays as it is. If it is whole, the next attempt finds that out
+            // without asking the server for anything.
+            progress.accept(new ModelDownload(id, done + Math.min(size, file.bytes()), total,
+                    ModelDownload.State.IDLE, "Cancelled"));
+            return Fetch.STOPPED;
+        }
+        if (arrived != Check.MATCH) {
             if (size >= file.bytes()) {
                 // Complete and still wrong: resuming would only append to a bad file and
                 // fail the same way on every later attempt.
@@ -553,7 +658,21 @@ public class ModelStore {
      * the check below cannot tell a truncated model from a whole one, and a file that does
      * not load must neither stay selected nor stay on disk.
      *
-     * @return the copy, or empty when the file was refused; the reason has been reported
+     * <p>Nothing that is in the models folder is ever written over. The copy used to go
+     * straight onto a file of the same name, and that is the commonest name there is: the
+     * one whisper.cpp publishes the model under. A truncated second download of a model
+     * that was installed and working destroyed it, failed to load, and was then deleted by
+     * the caller as the copy that did not load. With the model in use it was worse: the
+     * file was replaced under the engine, switching to it did nothing because the location
+     * was the same, and the next launch could not load it. So the bytes arrive under a
+     * temporary name beside the target and are moved into place whole, and when the name
+     * is taken by a different file the copy gets a name of its own ({@code name-2.bin}).
+     * The name of a catalogue file is given only to that very file, checksum and all:
+     * anything else under it would be taken by the next download for an unfinished
+     * transfer and continued.
+     *
+     * @return the copy, or the file already there when it is the same one; empty when the
+     *         file was refused, and the reason has been reported
      */
     public Optional<InstalledModel> install(Path source, Consumer<ModelDownload> progress) {
         try {
@@ -567,11 +686,26 @@ public class ModelStore {
                 return Optional.empty();
             }
 
-            Path copy = directory.resolve(source.getFileName());
-            Files.createDirectories(directory);
-            // A file picked from inside the models folder is the copy already; Files.copy
-            // leaves a file copied onto itself alone.
-            Files.copy(source, copy, StandardCopyOption.REPLACE_EXISTING);
+            Path copy;
+            synchronized (installing) {
+                Files.createDirectories(directory);
+                clearInterruptedCopies();
+                Path named = directory.resolve(source.getFileName().toString());
+                Path existing = alreadyThere(source, named);
+                if (existing != null) {
+                    progress.accept(new ModelDownload("", size, size, ModelDownload.State.DONE, "Copied"));
+                    log.info("Model {} is in the models folder already", existing.getFileName());
+                    return Optional.of(resolve(existing));
+                }
+                copy = freeName(source, named);
+                Path incoming = copy.resolveSibling(copy.getFileName() + INCOMING);
+                try {
+                    Files.copy(source, incoming, StandardCopyOption.REPLACE_EXISTING);
+                    moveIntoPlace(incoming, copy);
+                } finally {
+                    Files.deleteIfExists(incoming);
+                }
+            }
             progress.accept(new ModelDownload("", size, size, ModelDownload.State.DONE, "Copied"));
             log.info("Model installed from {} to {}", source, copy);
             return Optional.of(resolve(copy));
@@ -581,6 +715,81 @@ public class ModelStore {
             progress.accept(new ModelDownload("", 0, 0, ModelDownload.State.FAILED,
                     e.getClass().getSimpleName() + ": " + e.getMessage()));
             return Optional.empty();
+        }
+    }
+
+    /**
+     * The file in the models folder that the picked one already is: picked from inside the
+     * folder, or the same bytes under the same name, as when the same download is chosen
+     * a second time. Null when a copy has to be made.
+     */
+    private Path alreadyThere(Path source, Path named) throws IOException {
+        if (!Files.isRegularFile(named)) {
+            return null;
+        }
+        if (Files.isSameFile(source, named)) {
+            return named;
+        }
+        return Files.size(source) == Files.size(named) && Files.mismatch(source, named) < 0 ? named : null;
+    }
+
+    /**
+     * Where the copy goes: under its own name when that is free and it may have it,
+     * otherwise under the first of {@code name-2}, {@code name-3} and so on that is.
+     */
+    private Path freeName(Path source, Path named) {
+        if (!Files.exists(named, LinkOption.NOFOLLOW_LINKS) && mayBeNamed(source, named)) {
+            return named;
+        }
+        String name = named.getFileName().toString();
+        int dot = name.lastIndexOf('.');
+        String stem = dot > 0 ? name.substring(0, dot) : name;
+        String extension = dot > 0 ? name.substring(dot) : "";
+        for (int n = 2; ; n++) {
+            Path candidate = directory.resolve(stem + "-" + n + extension);
+            if (!Files.exists(candidate, LinkOption.NOFOLLOW_LINKS) && mayBeNamed(source, candidate)) {
+                return candidate;
+            }
+        }
+    }
+
+    /**
+     * A name the catalogue uses belongs to the catalogue: the file of a single-file model
+     * only when the picked file is that file, and the folder of any other model never.
+     */
+    private boolean mayBeNamed(Path source, Path candidate) {
+        for (ModelSpec spec : catalogue) {
+            if (!location(spec).equals(candidate)) {
+                continue;
+            }
+            return spec.files().size() == 1
+                    && check(source, spec.files().getFirst(), false) == Check.MATCH;
+        }
+        return true;
+    }
+
+    /** One rename, so the name is either absent or the whole file, also after a crash. */
+    private static void moveIntoPlace(Path incoming, Path target) throws IOException {
+        try {
+            Files.move(incoming, target, StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException e) {
+            // Not on the volumes a home folder is on. Without REPLACE_EXISTING this still
+            // fails rather than write over a file that appeared in the meantime.
+            Files.move(incoming, target);
+        }
+    }
+
+    /** What a copy left behind when the application died in the middle of it. Under the install lock. */
+    private void clearInterruptedCopies() {
+        try (Stream<Path> files = Files.list(directory)) {
+            files.filter(Files::isRegularFile)
+                    .filter(file -> file.getFileName().toString().endsWith(INCOMING))
+                    .forEach(file -> {
+                        log.info("Removing {}, left by a copy that did not finish", file.getFileName());
+                        remove(file);
+                    });
+        } catch (IOException e) {
+            log.warn("Could not look for unfinished copies in {}", directory, e);
         }
     }
 
@@ -620,29 +829,45 @@ public class ModelStore {
         }
     }
 
-    /** A catalogue file is one known file, so the size and the whole hash have to match. */
-    private boolean matches(Path path, ModelFile file) {
+    private enum Check { MATCH, MISMATCH, CANCELLED }
+
+    /** Inside a download, where Cancel applies. */
+    private Check check(Path path, ModelFile file) {
+        return check(path, file, true);
+    }
+
+    /**
+     * A catalogue file is one known file, so the size and the whole hash have to match.
+     *
+     * <p>Hashing the largest model takes seconds, and Cancel pressed during "Checking the
+     * file" used to do nothing until it was over, and then nothing at all for the last
+     * file. {@code CANCELLED} is not a verdict on the file: it is left exactly as it is.
+     */
+    private Check check(Path path, ModelFile file, boolean cancellable) {
         try {
             if (sizeOf(path) != file.bytes()) {
-                return false;
+                return Check.MISMATCH;
             }
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             try (InputStream in = Files.newInputStream(path)) {
                 byte[] buffer = new byte[1 << 20];
                 int read;
                 while ((read = in.read(buffer)) > 0) {
+                    if (cancellable && cancelled) {
+                        return Check.CANCELLED;
+                    }
                     digest.update(buffer, 0, read);
                 }
             }
             String actual = HexFormat.of().formatHex(digest.digest());
             if (!file.sha256().equals(actual)) {
                 log.warn("Checksum mismatch for {}: {}", path, actual);
-                return false;
+                return Check.MISMATCH;
             }
-            return true;
+            return Check.MATCH;
         } catch (Exception e) {
             log.warn("Could not verify {}", path, e);
-            return false;
+            return Check.MISMATCH;
         }
     }
 
