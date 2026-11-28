@@ -5,6 +5,7 @@ package com.viskly.ui;
 
 import java.awt.BorderLayout;
 import java.awt.CardLayout;
+import java.awt.Color;
 import java.awt.Desktop;
 import java.awt.FileDialog;
 import java.awt.Dimension;
@@ -25,6 +26,7 @@ import javax.swing.JLabel;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
 import javax.swing.SwingUtilities;
+import javax.swing.Timer;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -33,6 +35,9 @@ import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 
 import com.viskly.asr.WhisperCppEngine;
+import com.viskly.audio.MicrophoneCapture;
+import com.viskly.audio.MicrophoneConsent;
+import com.viskly.audio.MicrophoneStatus;
 import com.viskly.history.Dictation;
 import com.viskly.history.HistoryStore;
 import com.viskly.hotkey.HotkeyListener;
@@ -84,6 +89,9 @@ public class SettingsWindow {
     private static final int HISTORY = 2;
     private static final int PERMISSIONS = 3;
 
+    /** How often the consents are read again while the Permissions section is in view. */
+    private static final int PERMISSIONS_POLL_MILLIS = 2000;
+
     private final Settings settings;
     private final ModelStore models;
     private final WhisperCppEngine engine;
@@ -91,6 +99,7 @@ public class SettingsWindow {
     private final HotkeyListener hotkey;
     private final TextInjector injector;
     private final UpdateCheck updates;
+    private final MicrophoneCapture microphone;
 
     private JFrame frame;
     private Sidebar sidebar;
@@ -115,10 +124,12 @@ public class SettingsWindow {
     private Pane permissionsPane;
     private PermissionCard microphoneCard;
     private PermissionCard accessibilityCard;
+    private Timer permissionsPoll;
+    private int section = MODEL;
 
     public SettingsWindow(Settings settings, ModelStore models, WhisperCppEngine engine,
                           HistoryStore history, HotkeyListener hotkey, TextInjector injector,
-                          UpdateCheck updates) {
+                          UpdateCheck updates, MicrophoneCapture microphone) {
         this.settings = settings;
         this.models = models;
         this.engine = engine;
@@ -126,6 +137,7 @@ public class SettingsWindow {
         this.hotkey = hotkey;
         this.injector = injector;
         this.updates = updates;
+        this.microphone = microphone;
     }
 
     /**
@@ -216,6 +228,7 @@ public class SettingsWindow {
     }
 
     private void onSection(int index) {
+        section = index;
         String name = switch (index) {
             case MODEL -> "model";
             case GENERAL -> "general";
@@ -228,6 +241,7 @@ public class SettingsWindow {
         }
         if (index == PERMISSIONS) {
             refreshPermissions();
+            permissionsPoll.restart();
         }
     }
 
@@ -512,21 +526,62 @@ public class SettingsWindow {
                 + "that a modifier key went down or up. Accessibility works as soon as the "
                 + "switch is on, with no restart."), 24);
         permissionsPane.row(Box.createVerticalGlue(), 0);
+
+        // The answers change in System Settings, in another application, and nothing says
+        // when. While this section is in view they are read again every couple of seconds,
+        // so the card turns green under the user's eyes instead of after a reopen. The
+        // timer stops itself as soon as the section or the window is left.
+        permissionsPoll = new Timer(PERMISSIONS_POLL_MILLIS, e -> {
+            if (frame.isShowing() && section == PERMISSIONS) {
+                refreshPermissions();
+            } else {
+                permissionsPoll.stop();
+            }
+        });
         return permissionsPane;
     }
 
     /**
-     * Read on every open rather than cached. The answer changes outside this application,
-     * in System Settings, and nothing tells us when it does.
+     * Read on every open rather than cached, and off the event thread: the microphone
+     * consent is a call into AVFoundation and the Accessibility one into
+     * ApplicationServices, a few milliseconds each on a good day.
      */
     private void refreshPermissions() {
-        // The microphone is the one consent macOS prompts for, and it refuses the audio
-        // line rather than reporting a denial, so the capture opening at startup is the
-        // only evidence available here.
-        microphoneCard.granted(true);
-        accessibilityCard.granted(injector.canPaste());
+        Thread.ofVirtual().name("viskly-permissions").start(() -> {
+            MicrophoneStatus status = microphoneStatus();
+            boolean paste = injector.canPaste();
+            SwingUtilities.invokeLater(() -> showPermissions(status, paste));
+        });
+    }
 
-        boolean all = injector.canPaste();
+    /** A failed read must not leave the card saying "checking" for good. */
+    private MicrophoneStatus microphoneStatus() {
+        try {
+            return microphone.status();
+        } catch (RuntimeException e) {
+            log.warn("Could not read the microphone status", e);
+            return new MicrophoneStatus(microphone.isOpen(), microphone.activeDevice(), false,
+                    MicrophoneConsent.UNKNOWN, false);
+        }
+    }
+
+    /**
+     * The microphone card used to say "granted" whatever the truth was, on the grounds that
+     * macOS refuses the line without the consent. It does not: the line opens and delivers
+     * zeros. What is shown now is what macOS reports, and where it reports nothing, what
+     * the line and the last recording have to say.
+     */
+    private void showPermissions(MicrophoneStatus status, boolean paste) {
+        Microphones.Advice advice = Microphones.advice(status);
+        Color colour = switch (advice.level()) {
+            case OK -> Ink.OK;
+            case WAITING -> Ink.AMBER;
+            case MISSING -> Ink.ACCENT;
+        };
+        microphoneCard.state(colour, advice.badge(), advice.text(), advice.settings());
+        accessibilityCard.granted(paste);
+
+        boolean all = paste && advice.level() == Microphones.Level.OK;
         permissionsPane.heading(all ? "Both granted" : "Something is missing",
                 all ? Ink.OK : Ink.ACCENT);
     }
