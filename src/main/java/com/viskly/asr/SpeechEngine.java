@@ -3,7 +3,9 @@
 
 package com.viskly.asr;
 
+import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
@@ -27,8 +29,17 @@ import com.viskly.model.ModelStore;
  * after the load has succeeded, never before, so a file that will not load cannot come
  * back at the next launch.
  *
- * <p><b>Threads.</b> {@link #switchTo}, {@link #reload} and startup block for as long as
- * a model takes to load, a few seconds, and must not be called on the event thread.
+ * <p><b>Startup.</b> The model the settings name is loaded on a thread of its own, begun
+ * by {@link #afterPropertiesSet} and not waited for. Loading inside the bean's
+ * initialisation held the whole context back for as long as the model took, and the menu
+ * bar icon and the shortcut are only set up once the context is: one to three seconds
+ * with nothing on screen, on a machine at rest (docs/performance.md). Until that load is
+ * over {@link #isStarting} is true and {@link #isReady} false, so a press of the shortcut
+ * is refused the way it is with no model, and nothing is recorded that might then have no
+ * model to go to.
+ *
+ * <p><b>Threads.</b> {@link #switchTo} and {@link #reload} block for as long as a model
+ * takes to load, a few seconds, and must not be called on the event thread.
  * They may be called from any other, and at the same time as anything else here:
  * <ul>
  *   <li>a switch waits for a transcription in flight to finish, then holds everything else
@@ -77,6 +88,12 @@ public class SpeechEngine implements InitializingBean, DisposableBean {
     private volatile TranscriptionEngine engine;
     private volatile InstalledModel active;
     private volatile LoadFailure failure;
+    /** True from the moment the startup load is decided on until it has loaded or failed. */
+    private volatile boolean starting;
+    private volatile Thread startup;
+    /** Written under the write lock. Once set no model is loaded any more; see {@link #destroy}. */
+    private volatile boolean closed;
+    private final List<Runnable> listeners = new CopyOnWriteArrayList<>();
 
     // Marked because of the second constructor, which tests use; see Settings.
     @Autowired
@@ -100,22 +117,96 @@ public class SpeechEngine implements InitializingBean, DisposableBean {
      */
     @Override
     public void afterPropertiesSet() {
-        if (!reload()) {
+        if (store.selected().isEmpty()) {
             log.warn("No model loaded: dictation stays off until one is downloaded or chosen");
+            return;
+        }
+        starting = true;
+        try {
+            // A platform thread, not a virtual one. The load is one native call that
+            // lasts seconds: a virtual thread would be pinned to its carrier for all of
+            // it and gain nothing, and whisper.cpp and ONNX Runtime get the stack the
+            // bundle sets for platform threads (-Xss4m). It also has a name of its own in
+            // a crash report, which is all a native crash leaves behind. A daemon, so a
+            // load that hangs cannot keep a quitting application alive.
+            startup = Thread.ofPlatform().name("viskly-model-load").daemon().start(this::loadAtStartup);
+        } catch (RuntimeException | Error e) {
+            // No thread to be had. Late is better than never: load it here, as before.
+            log.warn("Could not start a thread for the model, loading it before anything else", e);
+            loadAtStartup();
+        }
+    }
+
+    private void loadAtStartup() {
+        try {
+            if (!reload()) {
+                log.warn("No model loaded: dictation stays off until one is downloaded or chosen");
+            }
+        } catch (RuntimeException | Error e) {
+            // switchTo turns every failure it knows into a LoadFailure. This is for the
+            // one it does not: with nobody waiting on this thread, it would end unseen.
+            log.error("Loading the model at startup failed", e);
+        } finally {
+            starting = false;
+            changed();
+        }
+    }
+
+    /** For tests: the startup load has loaded or failed when this returns. */
+    void awaitStartup() throws InterruptedException {
+        Thread loading = startup;
+        if (loading != null) {
+            loading.join();
         }
     }
 
     /**
-     * True when a dictation can be taken: a model is loaded, or one is being loaded right
-     * now and the recording will wait for it.
+     * True when a dictation can be taken: a model is loaded, or another is being switched
+     * to right now and the recording will wait for it. False while the first model is
+     * still loading at startup; see {@link #isStarting}.
      */
     public boolean isReady() {
-        return engine != null || switching.get() > 0;
+        return engine != null || (switching.get() > 0 && !starting);
     }
 
-    /** True while a model is being loaded; for the window to show that it is busy. */
+    /**
+     * True while a model is being loaded, at startup or by a switch; for the window to
+     * show that it is busy.
+     */
     public boolean isSwitching() {
         return switching.get() > 0;
+    }
+
+    /**
+     * True from startup until the model the settings name has loaded or failed to; false
+     * from the beginning when they name none that is on disk. While it is true dictation
+     * is refused although a model is on its way: "loading", not "missing", is the thing
+     * to tell the user. Afterwards {@link #isReady}, {@link #activeModel} and
+     * {@link #lastFailure} say how it went.
+     */
+    public boolean isStarting() {
+        return starting;
+    }
+
+    /**
+     * Called, on whichever thread, whenever what {@link #isReady}, {@link #isSwitching},
+     * {@link #isStarting}, {@link #activeModel} or {@link #lastFailure} answer may have
+     * changed: a load began, ended or failed, or the model was freed. The startup load
+     * ends on a thread nobody waits for, and without this nothing would learn of it.
+     * The listener must not block and must not call back into a load.
+     */
+    public void onChange(Runnable listener) {
+        listeners.add(listener);
+    }
+
+    private void changed() {
+        for (Runnable listener : listeners) {
+            try {
+                listener.run();
+            } catch (RuntimeException e) {
+                log.warn("A listener to the engine failed", e);
+            }
+        }
     }
 
     /** What is in memory, for the interface. Empty when nothing is. */
@@ -166,8 +257,15 @@ public class SpeechEngine implements InitializingBean, DisposableBean {
      */
     public boolean switchTo(InstalledModel next) {
         switching.incrementAndGet();
+        changed();
         lock.writeLock().lock();
         try {
+            if (closed) {
+                // The application is quitting and destroy() has been through. A model
+                // loaded now would never be freed, and the process would be torn down
+                // around a native load still running.
+                return false;
+            }
             InstalledModel previous = active;
             TranscriptionEngine old = engine;
             if (old != null && previous != null && previous.location().equals(next.location())) {
@@ -201,6 +299,7 @@ public class SpeechEngine implements InitializingBean, DisposableBean {
         } finally {
             lock.writeLock().unlock();
             switching.decrementAndGet();
+            changed();
         }
     }
 
@@ -255,16 +354,24 @@ public class SpeechEngine implements InitializingBean, DisposableBean {
         return model == null ? "no model" : model.name();
     }
 
-    /** Waits for a transcription in flight: freeing a model under a native call crashes. */
+    /**
+     * Waits for a transcription in flight: freeing a model under a native call crashes.
+     * And for a load in flight, the one begun at startup included, which holds the same
+     * lock: quitting while the model is still loading frees it once it has loaded, rather
+     * than leaving a native call running in a process that is being taken down. A load
+     * that has not reached the lock yet finds {@code closed} set and does not begin.
+     */
     @Override
     public void destroy() {
         lock.writeLock().lock();
         try {
+            closed = true;
             if (engine != null) {
                 release(engine, active);
             }
         } finally {
             lock.writeLock().unlock();
         }
+        changed();
     }
 }
