@@ -3,6 +3,7 @@
 
 package com.viskly.ui;
 
+import java.awt.BasicStroke;
 import java.awt.Color;
 import java.awt.Dimension;
 import java.awt.Graphics;
@@ -10,6 +11,7 @@ import java.awt.Graphics2D;
 import java.awt.GraphicsEnvironment;
 import java.awt.Rectangle;
 import java.awt.RenderingHints;
+import java.awt.geom.Ellipse2D;
 import java.awt.geom.RoundRectangle2D;
 import java.util.Arrays;
 
@@ -25,6 +27,8 @@ import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 
 import com.viskly.audio.AudioLevel;
+import com.viskly.audio.Recorder;
+import com.viskly.hotkey.ModifierKey;
 import com.viskly.ui.theme.Draw;
 import com.viskly.ui.theme.Ink;
 import com.viskly.settings.Settings;
@@ -42,6 +46,12 @@ import com.viskly.session.SessionEvents;
  * <p>While transcribing, the bars turn into a smooth wave — movement without meaning,
  * because the processing time is not known in advance. A different shape and colour carry
  * the message "stop talking, wait".
+ *
+ * <p>Three states need words, because a colour cannot say what to do next: a hands-free
+ * recording (how to end it, with no key held to let go of), a recording the microphone
+ * ended by itself while the key is still down, and a press that arrived while the previous
+ * dictation is still with the model. The pill grows to the right by the width of a short
+ * caption for exactly as long as one of those holds, and is back to bars alone otherwise.
  *
  * <p>This window's most important property is invisible: it <b>must not take focus</b>.
  * If it did, the frontmost application would stop being frontmost and the synthetic
@@ -61,7 +71,20 @@ public class RecordingIndicator implements SmartLifecycle {
     private static final Color PILL = new Color(0x111517);
     private static final Color EDGE = new Color(0x262E30);
 
-    private enum Phase { HIDDEN, RECORDING, WORKING }
+    /** How long "Still transcribing" stays, in frames of the meter: about a second and a half. */
+    private static final int BUSY_FRAMES = 45;
+
+    enum Phase {
+        HIDDEN,
+        /** The key is held. */
+        RECORDING,
+        /** Recording with no key held, until the shortcut is pressed again. */
+        HANDS_FREE,
+        /** The microphone stopped by itself and the key is still down. Nothing is being heard. */
+        STOPPED,
+        /** The model is running. */
+        WORKING
+    }
 
     private final Settings settings;
     private final AudioLevel microphone;
@@ -83,7 +106,7 @@ public class RecordingIndicator implements SmartLifecycle {
 
     private void build() {
         try {
-            meter = new Meter(microphone);
+            meter = new Meter(microphone, this::fit);
             window = new JWindow();
             window.setAlwaysOnTop(true);
             // Both calls are needed: the first refuses keyboard focus, the second stops
@@ -91,31 +114,45 @@ public class RecordingIndicator implements SmartLifecycle {
             window.setFocusableWindowState(false);
             window.setAutoRequestFocus(false);
             window.setContentPane(meter);
-            window.setSize(meter.getPreferredSize());
-
-            // The rounding comes from the window shape, not a transparent background.
-            //
-            // The version with setBackground(alpha=0) flickered over any non-empty content:
-            // the panel was transparent, so Swing cleared the area to full transparency
-            // before every frame and only then drew. The macOS compositor would catch that
-            // intermediate state and show what was underneath for a fraction of a second.
-            // Over an empty desktop there is nothing to see — hence the impression that the
-            // problem only happened sometimes.
-            //
-            // A window with a defined shape is opaque, so that step does not exist at all.
-            // The price: edges are clipped hard, without antialiasing.
-            try {
-                Dimension size = meter.getPreferredSize();
-                window.setShape(new RoundRectangle2D.Double(
-                        0, 0, size.width, size.height, size.height, size.height));
-            } catch (UnsupportedOperationException e) {
-                log.debug("Window shapes unsupported — the indicator will be rectangular");
-            }
-            place();
+            fit();
         } catch (RuntimeException | Error e) {
             log.warn("Could not build the indicator — carrying on without it", e);
             window = null;
         }
+    }
+
+    /**
+     * Sizes the window to the meter, which is wider while it carries a caption, and puts
+     * it back in the middle. On the event thread. Resizing does not activate a window, so
+     * the pill still never takes focus: the two calls in {@link #build()} hold for its life.
+     */
+    private void fit() {
+        if (window == null) {
+            return;
+        }
+        Dimension size = meter.getPreferredSize();
+        if (size.equals(window.getSize())) {
+            return;
+        }
+        window.setSize(size);
+        // The rounding comes from the window shape, not a transparent background.
+        //
+        // The version with setBackground(alpha=0) flickered over any non-empty content:
+        // the panel was transparent, so Swing cleared the area to full transparency
+        // before every frame and only then drew. The macOS compositor would catch that
+        // intermediate state and show what was underneath for a fraction of a second.
+        // Over an empty desktop there is nothing to see — hence the impression that the
+        // problem only happened sometimes.
+        //
+        // A window with a defined shape is opaque, so that step does not exist at all.
+        // The price: edges are clipped hard, without antialiasing.
+        try {
+            window.setShape(new RoundRectangle2D.Double(
+                    0, 0, size.width, size.height, size.height, size.height));
+        } catch (UnsupportedOperationException e) {
+            log.debug("Window shapes unsupported — the indicator will be rectangular");
+        }
+        place();
     }
 
     /**
@@ -131,25 +168,72 @@ public class RecordingIndicator implements SmartLifecycle {
 
     @EventListener
     public void onRecordingStarted(SessionEvents.RecordingStarted event) {
-        show(Phase.RECORDING);
+        show(Phase.RECORDING, null);
+    }
+
+    /**
+     * The one state with nothing to let go of. Without the cue, someone who double-tapped
+     * by accident is looking at a pill that will not go away and has no idea why.
+     */
+    @EventListener
+    public void onLatched(SessionEvents.RecordingLatched event) {
+        show(Phase.HANDS_FREE, handsFreeCaption(settings.hotkey()));
+    }
+
+    /**
+     * With the key still down the dictation is not over, but the bars must stop claiming
+     * that anything is being heard. With no key held the session transcribes at once and
+     * {@link SessionEvents.RecordingStopped} is already on its way; the menu bar says why.
+     */
+    @EventListener
+    public void onCutShort(SessionEvents.RecordingCutShort event) {
+        if (event.keyHeld()) {
+            show(Phase.STOPPED, stoppedCaption(event.reason()));
+        }
     }
 
     @EventListener
     public void onRecordingStopped(SessionEvents.RecordingStopped event) {
-        show(Phase.WORKING);
+        show(Phase.WORKING, null);
+    }
+
+    /** The press was heard and refused: a caption for a moment, no sound, no window. */
+    @EventListener
+    public void onBusy(SessionEvents.DictationBusy event) {
+        SwingUtilities.invokeLater(() -> {
+            // Only over the wave. In the instant between the transcript and its delivery
+            // the pill is already gone, and bringing it back to say "wait" would outlast
+            // the wait.
+            if (window != null && window.isVisible()) {
+                meter.nudge("Still transcribing", BUSY_FRAMES);
+                fit();
+            }
+        });
     }
 
     @EventListener
     public void onTranscript(SessionEvents.TranscriptReady event) {
-        show(Phase.HIDDEN);
+        show(Phase.HIDDEN, null);
     }
 
     @EventListener
     public void onDiscarded(SessionEvents.DictationDiscarded event) {
-        show(Phase.HIDDEN);
+        show(Phase.HIDDEN, null);
     }
 
-    private void show(Phase phase) {
+    /** The symbol printed on the key, without the side: the user has just pressed it twice. */
+    static String handsFreeCaption(String hotkey) {
+        return "Press " + ModifierKey.valueOf(hotkey).symbol() + " to finish";
+    }
+
+    static String stoppedCaption(Recorder.CutShort reason) {
+        return switch (reason) {
+            case LIMIT -> "Limit reached, release the key";
+            case DEVICE_LOST -> "Microphone lost, release the key";
+        };
+    }
+
+    private void show(Phase phase, String caption) {
         SwingUtilities.invokeLater(() -> {
             if (window == null) {
                 return;
@@ -157,9 +241,11 @@ public class RecordingIndicator implements SmartLifecycle {
             if (phase == Phase.HIDDEN) {
                 meter.idle();
                 window.setVisible(false);
+                fit();
                 return;
             }
-            meter.set(phase);
+            meter.set(phase, caption);
+            fit();
             if (!window.isVisible()) {
                 place();
                 window.setVisible(true);
@@ -183,8 +269,14 @@ public class RecordingIndicator implements SmartLifecycle {
         return running;
     }
 
-    /** Drawn by hand: a dot and 18 rectangles is less code than any Swing component. */
-    private static final class Meter extends JPanel {
+    /**
+     * Drawn by hand: a dot and 18 rectangles is less code than any Swing component.
+     *
+     * <p>One timer for the life of the meter, running only while the pill shows. The
+     * caption that goes away by itself is counted in that timer's frames instead of being
+     * given a timer of its own, so there is nothing more to stop when the pill hides.
+     */
+    static final class Meter extends JPanel {
 
         private static final long serialVersionUID = 1L;
 
@@ -195,19 +287,29 @@ public class RecordingIndicator implements SmartLifecycle {
         /** Room for the dot on the left; the right side only needs breathing space. */
         private static final int PAD_LEFT = 42;
         private static final int PAD_RIGHT = 22;
+        private static final int CAPTION_GAP = 14;
         private static final int HEIGHT = 44;
         private static final int MAX_BAR = 22;
         private static final int MIN_BAR = 3;
+        private static final int BARS_W = BARS * (BAR_W + GAP) - GAP;
 
         private final transient AudioLevel source;
         private final transient Timer clock;
+        private final transient Runnable resized;
         private final float[] history = new float[BARS];
 
         private Phase phase = Phase.HIDDEN;
         private double wave;
+        /** What the phase itself has to say, or null. */
+        private String caption;
+        /** Said over it for a moment, or null. */
+        private String nudge;
+        private int nudgeFrames;
 
-        Meter(AudioLevel source) {
+        /** @param resized called on the event thread when a caption left by itself */
+        Meter(AudioLevel source, Runnable resized) {
             this.source = source;
+            this.resized = resized;
             // Opaque: it was the lack of this that caused the flicker.
             setOpaque(true);
             setBackground(PILL);
@@ -216,8 +318,13 @@ public class RecordingIndicator implements SmartLifecycle {
             this.clock = new Timer(33, e -> tick());
         }
 
-        private void tick() {
-            if (phase == Phase.RECORDING) {
+        void tick() {
+            if (nudge != null && --nudgeFrames <= 0) {
+                nudge = null;
+                repaint();
+                resized.run();
+            }
+            if (phase == Phase.RECORDING || phase == Phase.HANDS_FREE) {
                 // Shift the history left and append the current reading on the right —
                 // that is what makes it look like a scrolling wave.
                 System.arraycopy(history, 1, history, 0, BARS - 1);
@@ -231,28 +338,57 @@ public class RecordingIndicator implements SmartLifecycle {
             }
             // Repaint the bar strip alone. The background, the border and the dot are
             // static, so redrawing them thirty times a second was pure waste.
-            repaint(PAD_LEFT - 1, 0, BARS * (BAR_W + GAP) - GAP + 2, HEIGHT);
+            repaint(PAD_LEFT - 1, 0, BARS_W + 2, HEIGHT);
         }
 
-        void set(Phase phase) {
-            this.phase = phase;
-            if (phase == Phase.RECORDING) {
+        void set(Phase next, String caption) {
+            // Going hands-free is the same recording carrying on: the bars keep what they
+            // have. Every other way into a phase starts from flat.
+            boolean sameRecording = phase == Phase.RECORDING && next == Phase.HANDS_FREE;
+            if (!sameRecording && next != Phase.WORKING) {
                 Arrays.fill(history, 0f);
             }
+            this.phase = next;
+            this.caption = caption;
+            this.nudge = null;
             if (!clock.isRunning()) {
                 clock.start();
             }
+            repaint();
+        }
+
+        /** A caption over the current one that removes itself after {@code frames} ticks. */
+        void nudge(String text, int frames) {
+            if (phase == Phase.HIDDEN) {
+                return;
+            }
+            nudge = text;
+            nudgeFrames = frames;
+            repaint();
         }
 
         void idle() {
             clock.stop();
             phase = Phase.HIDDEN;
+            caption = null;
+            nudge = null;
             Arrays.fill(history, 0f);
+        }
+
+        boolean animating() {
+            return clock.isRunning();
+        }
+
+        String shownCaption() {
+            return nudge != null ? nudge : caption;
         }
 
         @Override
         public Dimension getPreferredSize() {
-            return new Dimension(PAD_LEFT + BARS * (BAR_W + GAP) - GAP + PAD_RIGHT, HEIGHT);
+            String text = shownCaption();
+            int words = text == null ? 0
+                    : CAPTION_GAP + getFontMetrics(Ink.body(12)).stringWidth(text);
+            return new Dimension(PAD_LEFT + BARS_W + words + PAD_RIGHT, HEIGHT);
         }
 
         @Override
@@ -269,20 +405,36 @@ public class RecordingIndicator implements SmartLifecycle {
             Draw.strokeRound(g2, EDGE, 0, 0, w, h, h);
 
             boolean working = phase == Phase.WORKING;
+            boolean stopped = phase == Phase.STOPPED;
 
-            // The dot says which of the two states this is without any text to read: red
-            // while the microphone is open, amber while the model runs.
-            g2.setColor(working ? Ink.AMBER : Ink.ACCENT);
+            // The dot says which state this is without any text to read: red while the
+            // microphone is open, amber while the model runs, grey when the microphone
+            // has stopped and nothing is happening until the key comes up.
+            g2.setColor(working ? Ink.AMBER : stopped ? Ink.FAINT : Ink.ACCENT);
             g2.fillOval(18, (h - DOT) / 2, DOT, DOT);
+            if (phase == Phase.HANDS_FREE) {
+                // A ring around the dot: the recording is held open by the application,
+                // not by a finger. It is what tells the two recording states apart at a
+                // glance, for someone who has stopped reading the caption.
+                g2.setColor(Ink.ACCENT);
+                g2.setStroke(new BasicStroke(1.2f));
+                g2.draw(new Ellipse2D.Float(18 - 3.5f, (h - DOT) / 2f - 3.5f, DOT + 7, DOT + 7));
+            }
 
             // White bars while recording, because they are showing a real measurement and
             // should be the brightest thing here. Amber while transcribing, matching the
             // dot, because that movement means nothing beyond "still working".
-            g2.setColor(working ? Ink.AMBER : Ink.IVORY);
+            g2.setColor(working ? Ink.AMBER : stopped ? Ink.FAINT : Ink.IVORY);
             for (int i = 0; i < BARS; i++) {
                 int bar = MIN_BAR + Math.round(history[i] * (MAX_BAR - MIN_BAR));
                 float x = PAD_LEFT + i * (BAR_W + GAP);
                 Draw.fillRound(g2, g2.getColor(), x, (h - bar) / 2f, BAR_W, bar, BAR_W);
+            }
+
+            String text = shownCaption();
+            if (text != null) {
+                Draw.text(g2, text, Ink.body(12), Ink.MUTED,
+                        PAD_LEFT + BARS_W + CAPTION_GAP, h / 2);
             }
 
             g2.dispose();

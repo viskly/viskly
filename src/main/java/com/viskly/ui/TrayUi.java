@@ -5,6 +5,7 @@ package com.viskly.ui;
 
 import java.awt.Color;
 import java.awt.Desktop;
+import java.awt.EventQueue;
 import java.awt.Graphics2D;
 import java.awt.Image;
 import java.awt.MenuItem;
@@ -25,8 +26,11 @@ import org.springframework.context.SmartLifecycle;
 import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 
+import com.viskly.audio.Recorder;
+import com.viskly.config.VisklyProperties;
 import com.viskly.hotkey.ModifierKey;
 import com.viskly.settings.Settings;
+import com.viskly.session.LastDictation;
 import com.viskly.session.SessionEvents;
 
 /**
@@ -47,6 +51,13 @@ public class TrayUi implements SmartLifecycle {
 
     private static final Color IDLE = new Color(128, 132, 130);
     private static final Color ACTIVE = new Color(229, 72, 77);
+    /** The indicator's amber: a press that was heard and refused. */
+    private static final Color REFUSED = new Color(217, 155, 74);
+
+    /** Long enough to catch the eye, short enough not to look like a new state. */
+    private static final int BLINK_MILLIS = 700;
+    /** A dead microphone and an impatient thumb should not fill Notification Centre. */
+    private static final long SAME_NOTICE_NANOS = 10_000_000_000L;
 
     /** Menu bar height, in points. */
     private static final int SIZE = 22;
@@ -57,16 +68,26 @@ public class TrayUi implements SmartLifecycle {
 
     private final ConfigurableApplicationContext context;
     private final Settings settings;
+    private final VisklyProperties props;
     private final SettingsWindow window;
+    private final LastDictation last;
 
     private volatile boolean running;
     private TrayIcon icon;
+    private MenuItem hint;
+    /** The colour the icon is meant to have; a blink returns to it. */
+    private volatile Color state = IDLE;
+    /** One timer, reused: a blink that is interrupted restarts it instead of adding another. */
+    private javax.swing.Timer blink;
+    private long microphoneNoticeAt = System.nanoTime() - SAME_NOTICE_NANOS;
 
     public TrayUi(ConfigurableApplicationContext context, Settings settings,
-                  SettingsWindow window) {
+                  VisklyProperties props, SettingsWindow window, LastDictation last) {
         this.context = context;
         this.settings = settings;
+        this.props = props;
         this.window = window;
+        this.last = last;
     }
 
     @Override
@@ -81,10 +102,30 @@ public class TrayUi implements SmartLifecycle {
         try {
             PopupMenu menu = new PopupMenu();
 
-            MenuItem hint = new MenuItem(hint(settings.hotkey()));
+            hint = new MenuItem(hint(settings.hotkey()));
             hint.setEnabled(false);
             settings.onChange(s -> hint.setLabel(hint(s.hotkey())));
             menu.add(hint);
+            menu.addSeparator();
+
+            // Both act on the application that was in front before the menu opened. A
+            // menu bar menu does not bring its owner forward, so that application is still
+            // the frontmost one when the action runs; LastDictation waits out the menu's
+            // closing and does the work off this thread.
+            MenuItem paste = new MenuItem("Paste last dictation");
+            paste.addActionListener(e -> last.paste());
+            MenuItem copy = new MenuItem("Copy last dictation");
+            copy.addActionListener(e -> last.copy());
+            paste.setEnabled(last.available());
+            copy.setEnabled(last.available());
+            // Greyed out until there is one: an item that does nothing when chosen reads
+            // as broken, and at launch there is nothing to paste.
+            last.onChange(() -> EventQueue.invokeLater(() -> {
+                paste.setEnabled(last.available());
+                copy.setEnabled(last.available());
+            }));
+            menu.add(paste);
+            menu.add(copy);
             menu.addSeparator();
 
             MenuItem open = new MenuItem("Settings…");
@@ -98,6 +139,8 @@ public class TrayUi implements SmartLifecycle {
             icon = new TrayIcon(glyph(IDLE), "Viskly", menu);
             icon.setImageAutoSize(true);
             SystemTray.getSystemTray().add(icon);
+            blink = new javax.swing.Timer(BLINK_MILLIS, e -> show(state));
+            blink.setRepeats(false);
         } catch (Exception e) {
             log.warn("Could not add the menu bar icon — carrying on without it", e);
             icon = null;
@@ -106,17 +149,104 @@ public class TrayUi implements SmartLifecycle {
 
     @EventListener
     public void onRecordingStarted(SessionEvents.RecordingStarted event) {
-        paint(ACTIVE, "Viskly — recording");
+        paint(ACTIVE, "Viskly: recording");
+    }
+
+    /**
+     * Hands-free has no key to let go of, so the two places that explain the shortcut say
+     * how this recording ends instead of how the next one starts.
+     */
+    @EventListener
+    public void onLatched(SessionEvents.RecordingLatched event) {
+        String key = ModifierKey.valueOf(settings.hotkey()).shortLabel();
+        paint(ACTIVE, "Viskly: recording hands-free, press " + key + " to finish");
+        label("Recording hands-free. Press " + key + " to finish");
+    }
+
+    @EventListener
+    public void onRecordingStopped(SessionEvents.RecordingStopped event) {
+        label(hint(settings.hotkey()));
+        paint(ACTIVE, "Viskly: transcribing");
     }
 
     @EventListener
     public void onTranscript(SessionEvents.TranscriptReady event) {
-        paint(IDLE, "Viskly");
+        idle();
     }
 
     @EventListener
     public void onDiscarded(SessionEvents.DictationDiscarded event) {
+        idle();
+    }
+
+    private void idle() {
+        label(hint(settings.hotkey()));
         paint(IDLE, "Viskly");
+    }
+
+    /**
+     * The microphone stopped while the user was still talking. Everything said after this
+     * moment is lost, so this is worth a notification in the way a finished dictation is
+     * not: the sooner they know, the less they say into nothing.
+     */
+    @EventListener
+    public void onCutShort(SessionEvents.RecordingCutShort event) {
+        label(hint(settings.hotkey()));
+        paint(IDLE, "Viskly: recording stopped");
+        String[] notice = cutShortNotice(event.reason(), event.keyHeld(), props.audio().maxSeconds());
+        notify(notice[0], notice[1]);
+    }
+
+    /**
+     * No notification and no sound: nothing went wrong, the user is only a moment early.
+     * The icon turns amber for an instant, which is enough to show the press was seen; the
+     * indicator says the rest.
+     */
+    @EventListener
+    public void onBusy(SessionEvents.DictationBusy event) {
+        EventQueue.invokeLater(() -> {
+            if (icon == null || blink == null) {
+                return;
+            }
+            show(REFUSED);
+            blink.restart();
+        });
+    }
+
+    @EventListener
+    public void onMicrophoneUnavailable(SessionEvents.MicrophoneUnavailable event) {
+        long now = System.nanoTime();
+        if (now - microphoneNoticeAt < SAME_NOTICE_NANOS) {
+            return;
+        }
+        microphoneNoticeAt = now;
+        notify("Viskly has no microphone",
+                "Nothing was recorded. Choose an input in Settings > General and check the "
+                        + "microphone in Settings > Permissions.");
+    }
+
+    /** Title and text. Static and separate so the wording can be tested without a menu bar. */
+    static String[] cutShortNotice(Recorder.CutShort reason, boolean keyHeld, int maxSeconds) {
+        String next = keyHeld
+                ? "Release the key to transcribe what was recorded."
+                : "What was recorded is being transcribed.";
+        return switch (reason) {
+            case LIMIT -> new String[] {
+                "Recording stopped at " + duration(maxSeconds),
+                "That is the longest a single dictation can be. " + next};
+            case DEVICE_LOST -> new String[] {
+                "The microphone stopped",
+                "It was unplugged or switched off. " + next};
+        };
+    }
+
+    /** "5 minutes" for the default; seconds only when the limit is not a whole minute. */
+    static String duration(int seconds) {
+        if (seconds >= 60 && seconds % 60 == 0) {
+            int minutes = seconds / 60;
+            return minutes == 1 ? "1 minute" : minutes + " minutes";
+        }
+        return seconds == 1 ? "1 second" : seconds + " seconds";
     }
 
     /**
@@ -127,20 +257,25 @@ public class TrayUi implements SmartLifecycle {
      */
     @EventListener
     public void onModelMissing(SessionEvents.ModelMissing event) {
-        if (icon != null) {
-            icon.displayMessage("Viskly needs its model",
-                    "Dictation is off until the model is downloaded. Opening settings.",
-                    TrayIcon.MessageType.WARNING);
-        }
+        notify("Viskly needs its model",
+                "Dictation is off until the model is downloaded. Opening settings.");
     }
 
     @EventListener
     public void onNotPasted(SessionEvents.TextNotPasted event) {
-        if (icon == null) {
-            return;
+        notify("Viskly: text is in the clipboard", event.reason());
+    }
+
+    /**
+     * A system notification from the menu bar item. It is the only channel here that
+     * reaches the user without a window of ours coming forward, and a window coming
+     * forward is what would send the next paste to the wrong place.
+     */
+    private void notify(String title, String text) {
+        TrayIcon target = icon;
+        if (target != null) {
+            target.displayMessage(title, text, TrayIcon.MessageType.WARNING);
         }
-        icon.displayMessage("Viskly — text is in the clipboard", event.reason(),
-                TrayIcon.MessageType.WARNING);
     }
 
     /**
@@ -195,11 +330,28 @@ public class TrayUi implements SmartLifecycle {
     }
 
     private void paint(Color color, String tooltip) {
-        if (icon == null) {
+        state = color;
+        TrayIcon target = icon;
+        if (target == null) {
             return;
         }
-        icon.setImage(glyph(color));
-        icon.setToolTip(tooltip);
+        target.setImage(glyph(color));
+        target.setToolTip(tooltip);
+    }
+
+    /** The image alone, leaving {@link #state} as what a blink goes back to. */
+    private void show(Color color) {
+        TrayIcon target = icon;
+        if (target != null) {
+            target.setImage(glyph(color));
+        }
+    }
+
+    private void label(String text) {
+        MenuItem item = hint;
+        if (item != null) {
+            EventQueue.invokeLater(() -> item.setLabel(text));
+        }
     }
 
     /**
@@ -229,6 +381,9 @@ public class TrayUi implements SmartLifecycle {
     @Override
     public void stop() {
         running = false;
+        if (blink != null) {
+            blink.stop();
+        }
         if (icon != null) {
             SystemTray.getSystemTray().remove(icon);
             icon = null;
