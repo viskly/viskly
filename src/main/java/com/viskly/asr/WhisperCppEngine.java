@@ -183,7 +183,12 @@ public final class WhisperCppEngine implements TranscriptionEngine {
             try {
                 int result = whisper.full(context, params, samples, samples.length);
                 if (result != 0) {
-                    log.warn("whisper.full returned {}", result);
+                    // An error, not a warning: the dictation is lost, and the session can
+                    // only say that the model returned no text. whisper.cpp explains itself
+                    // in its own log, which is off unless verbose-model-log is set, so what
+                    // the code is known to mean is said here.
+                    log.error("whisper.cpp could not transcribe {} samples: whisper_full returned {}{}",
+                            samples.length, result, meaning(result));
                     return "";
                 }
                 StringBuilder text = new StringBuilder();
@@ -197,6 +202,20 @@ public final class WhisperCppEngine implements TranscriptionEngine {
                 return "";
             }
         }
+    }
+
+    /**
+     * What a code of whisper_full stands for, for the one that has been met. -6 is
+     * whisper.cpp's "failed to encode", and it was seen for real: with the Mac out of
+     * swap, Metal refused every command buffer ("failed with status 5", "Internal Error")
+     * for every model, in every new process, until memory was free again. Nothing was
+     * wrong with the model or the recording, and each call came back within milliseconds.
+     */
+    private static String meaning(int code) {
+        return code == -6
+                ? " (the encoder failed. With Metal that is the graphics chip refusing the work, "
+                        + "which happens when the Mac is very short of memory)"
+                : "";
     }
 
     /**
