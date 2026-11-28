@@ -36,10 +36,10 @@ import org.slf4j.LoggerFactory;
  *
  * <p>Escape is a key, not a modifier, and a global monitor gets keys only with Input
  * Monitoring, so it is not watched here but by {@link EscapeTap}, on Accessibility, and
- * only while a recording is in progress. The session says when that is, through
- * {@link #recordingInProgress}: it used to be "while the shortcut is held", which was the
- * same thing until a recording could run hands-free with the key up. The rest of the time
- * this application is handed no key events at all.
+ * only from the start of a recording until its text is handed over. The session says
+ * when that is, through {@link #recordingInProgress}: it used to be "while the shortcut
+ * is held", which was the same thing until a recording could run hands-free with the key
+ * up. The rest of the time this application is handed no key events at all.
  *
  * <p>Monitors deliver on the main thread, the one AppKit and AWT share. The handlers read
  * one field of the event and hand the work on; anything slower would stall every window of
@@ -63,7 +63,7 @@ public final class MacModifierMonitor implements HotkeyListener {
     private volatile Callbacks callbacks = NOOP;
     private volatile boolean down;
     private volatile boolean closing;
-    /** A recording is running: Escape is watched and reported, key held or not. */
+    /** A recording or its transcription is running: Escape is watched and reported, key held or not. */
     private volatile boolean recording;
     /** Escape arrived with the shortcut down; nothing more is reported until it comes up. */
     private volatile boolean spent;
