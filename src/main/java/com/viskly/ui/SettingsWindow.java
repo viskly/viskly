@@ -5,6 +5,7 @@ package com.viskly.ui;
 
 import java.awt.BorderLayout;
 import java.awt.CardLayout;
+import java.awt.Color;
 import java.awt.Desktop;
 import java.awt.FileDialog;
 import java.awt.Dimension;
@@ -18,13 +19,13 @@ import java.nio.file.Path;
 import java.util.List;
 
 import javax.swing.Box;
-import javax.swing.BoxLayout;
 import javax.swing.JComponent;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
 import javax.swing.SwingUtilities;
+import javax.swing.Timer;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -33,6 +34,9 @@ import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 
 import com.viskly.asr.WhisperCppEngine;
+import com.viskly.audio.MicrophoneCapture;
+import com.viskly.audio.MicrophoneConsent;
+import com.viskly.audio.MicrophoneStatus;
 import com.viskly.history.Dictation;
 import com.viskly.history.HistoryStore;
 import com.viskly.hotkey.HotkeyListener;
@@ -42,29 +46,26 @@ import com.viskly.model.ModelDownload;
 import com.viskly.model.ModelStore;
 import com.viskly.session.SessionEvents;
 import com.viskly.settings.Settings;
+import com.viskly.text.Dictionary;
+import com.viskly.text.Snippets;
 import com.viskly.ui.theme.Ask;
 import com.viskly.ui.theme.Card;
 import com.viskly.ui.theme.Draw;
-import com.viskly.ui.theme.Field;
 import com.viskly.ui.theme.Hint;
 import com.viskly.ui.theme.FlatButton;
-import com.viskly.ui.theme.Icons;
 import com.viskly.ui.theme.Ink;
 import com.viskly.ui.theme.Pane;
-import com.viskly.ui.theme.Row;
 import com.viskly.ui.theme.Scroll;
-import com.viskly.ui.theme.Select;
 import com.viskly.ui.theme.Sidebar;
 import com.viskly.ui.theme.ThinProgress;
-import com.viskly.ui.theme.Toggle;
 import com.viskly.update.UpdateCheck;
 
 /**
  * The one window this application has.
  *
- * <p>It exists for four things a menu bar icon cannot do: download 574 MB with something
- * to look at, change a setting that used to live inside the jar, show what has been
- * dictated, and say which of the two macOS consents is missing.
+ * <p>It exists for what a menu bar icon cannot do: download 574 MB with something to look
+ * at, change a setting that used to live inside the jar, keep the user's own words and
+ * snippets, show what has been dictated, and say which of the macOS consents is missing.
  *
  * <p>Everything in it is painted by this codebase. That is not decoration for its own
  * sake — a {@code JTabbedPane} with default buttons and a {@code JTable} is recognisably a
@@ -73,16 +74,27 @@ import com.viskly.update.UpdateCheck;
  *
  * <p>Built lazily on first use. Most sessions never open it, and a window nobody asks for
  * has no business costing startup time.
+ *
+ * <p>The frame, the Model, History and Permissions sections are here. General, Dictionary
+ * and Snippets are classes of their own ({@link GeneralPane}, {@link DictionaryPane},
+ * {@link SnippetsPane}): with them inside, this file was on its way past a thousand lines.
  */
 @Component
 public class SettingsWindow {
 
     private static final Logger log = LoggerFactory.getLogger(SettingsWindow.class);
 
-    private static final int MODEL = 0;
-    private static final int GENERAL = 1;
-    private static final int HISTORY = 2;
-    private static final int PERMISSIONS = 3;
+    // The position in the sidebar, which is also what show(int) takes. Package-private for
+    // the preview harness under src/test, which walks through them.
+    static final int MODEL = 0;
+    static final int GENERAL = 1;
+    static final int DICTIONARY = 2;
+    static final int SNIPPETS = 3;
+    static final int HISTORY = 4;
+    static final int PERMISSIONS = 5;
+
+    /** How often the consents are read again while the Permissions section is in view. */
+    private static final int PERMISSIONS_POLL_MILLIS = 2000;
 
     private final Settings settings;
     private final ModelStore models;
@@ -91,6 +103,9 @@ public class SettingsWindow {
     private final HotkeyListener hotkey;
     private final TextInjector injector;
     private final UpdateCheck updates;
+    private final MicrophoneCapture microphone;
+    private final Dictionary dictionary;
+    private final Snippets snippets;
 
     private JFrame frame;
     private Sidebar sidebar;
@@ -102,12 +117,9 @@ public class SettingsWindow {
     private FlatButton downloadButton;
     private FlatButton chooseButton;
 
-    private Select<ModifierKey> keySelect;
-    private Field languageField;
-    private Toggle pasteToggle;
-    private Toggle historyToggle;
-    private Field restoreField;
-    private Field marginField;
+    private GeneralPane generalPane;
+    private DictionaryPane dictionaryPane;
+    private SnippetsPane snippetsPane;
 
     private Pane historyPane;
     private HistoryList historyList;
@@ -115,10 +127,13 @@ public class SettingsWindow {
     private Pane permissionsPane;
     private PermissionCard microphoneCard;
     private PermissionCard accessibilityCard;
+    private Timer permissionsPoll;
+    private int section = MODEL;
 
     public SettingsWindow(Settings settings, ModelStore models, WhisperCppEngine engine,
                           HistoryStore history, HotkeyListener hotkey, TextInjector injector,
-                          UpdateCheck updates) {
+                          UpdateCheck updates, MicrophoneCapture microphone,
+                          Dictionary dictionary, Snippets snippets) {
         this.settings = settings;
         this.models = models;
         this.engine = engine;
@@ -126,6 +141,9 @@ public class SettingsWindow {
         this.hotkey = hotkey;
         this.injector = injector;
         this.updates = updates;
+        this.microphone = microphone;
+        this.dictionary = dictionary;
+        this.snippets = snippets;
     }
 
     /**
@@ -150,7 +168,7 @@ public class SettingsWindow {
         show(models.isPresent() ? GENERAL : MODEL);
     }
 
-    private void show(int section) {
+    void show(int section) {
         SwingUtilities.invokeLater(() -> {
             if (frame == null) {
                 build();
@@ -187,13 +205,20 @@ public class SettingsWindow {
 
         deck = new JPanel(cards = new CardLayout());
         deck.setOpaque(false);
+        generalPane = new GeneralPane(settings, microphone, updates, this::refresh);
+        dictionaryPane = new DictionaryPane(dictionary);
+        snippetsPane = new SnippetsPane(snippets);
+
         deck.add(modelPane(), "model");
-        deck.add(generalPane(), "general");
+        deck.add(generalPane.view(), "general");
+        deck.add(dictionaryPane.view(), "dictionary");
+        deck.add(snippetsPane.view(), "snippets");
         deck.add(historyPane(), "history");
         deck.add(permissionsPane(), "permissions");
 
-        sidebar = new Sidebar(List.of("Model", "General", "History", "Permissions"),
-                this::onSection);
+        // In the order of the constants above: the index the sidebar reports is the section.
+        sidebar = new Sidebar(List.of("Model", "General", "Dictionary", "Snippets", "History",
+                "Permissions"), this::onSection);
         sidebar.version(version());
 
         JPanel root = new JPanel(new BorderLayout()) {
@@ -216,18 +241,28 @@ public class SettingsWindow {
     }
 
     private void onSection(int index) {
+        section = index;
         String name = switch (index) {
             case MODEL -> "model";
             case GENERAL -> "general";
+            case DICTIONARY -> "dictionary";
+            case SNIPPETS -> "snippets";
             case HISTORY -> "history";
             default -> "permissions";
         };
         cards.show(deck, name);
-        if (index == HISTORY) {
-            historyList.reload(history.recent(200));
-        }
-        if (index == PERMISSIONS) {
-            refreshPermissions();
+        switch (index) {
+            case GENERAL -> generalPane.shown();
+            case DICTIONARY -> dictionaryPane.shown();
+            case SNIPPETS -> snippetsPane.shown();
+            case HISTORY -> historyList.reload(history.recent(200));
+            case PERMISSIONS -> {
+                refreshPermissions();
+                permissionsPoll.restart();
+            }
+            default -> {
+                // The Model section is kept current by refresh().
+            }
         }
     }
 
@@ -346,107 +381,6 @@ public class SettingsWindow {
         return bytes / 1024 / 1024 + " MB";
     }
 
-    // ---------- General ----------
-
-    private JComponent generalPane() {
-        Pane pane = new Pane("Preferences", "General", Ink.AMBER);
-
-        keySelect = new Select<>(ModifierKey.values(),
-                ModifierKey.valueOf(settings.hotkey()), ModifierKey::label,
-                key -> Icons.keyCap(key.symbol()));
-        pane.row(new Row("Shortcut", "Hold it and speak. Modifiers only, so it types nothing.",
-                keySelect), 0);
-
-        languageField = new Field(settings.language(), 200);
-        pane.row(new Row("Language", "ISO-639-1 code, for example pl or en.",
-                languageField), 4);
-
-        pasteToggle = new Toggle(settings.injectEnabled());
-        pane.row(new Row("Paste into the frontmost app",
-                "Off: the text only reaches the clipboard.", pasteToggle), 4);
-
-        historyToggle = new Toggle(settings.historyEnabled());
-        pane.row(new Row("Keep a history of dictations",
-                "Stored on this machine only, in ~/.viskly/history.db.", historyToggle), 4);
-
-        restoreField = new Field(String.valueOf(settings.restoreDelayMillis()), 120);
-        pane.row(new Row("Clipboard restore",
-                "Milliseconds before your own clipboard comes back.", restoreField), 4);
-
-        marginField = new Field(String.valueOf(settings.indicatorBottomMargin()), 120);
-        pane.row(new Row("Indicator height",
-                "Pixels between the pill and the top edge of the Dock.", marginField), 4);
-
-        FlatButton check = new FlatButton("Check now", FlatButton.Kind.GHOST, null);
-        check.addActionListener(e -> checkForUpdates(check));
-        pane.row(new Row("Updates",
-                "Asks GitHub for the latest release. Only when you press this.", check), 4);
-
-        FlatButton save = new FlatButton("Save", FlatButton.Kind.PRIMARY, e -> save());
-        JPanel footer = buttons(save);
-        footer.add(Box.createHorizontalStrut(16));
-        footer.add(note("The shortcut applies immediately."));
-        pane.row(footer, 28);
-        pane.row(Box.createVerticalGlue(), 0);
-        return pane;
-    }
-
-    private void checkForUpdates(FlatButton button) {
-        button.setEnabled(false);
-        button.setText("Checking");
-        Thread.ofVirtual().name("viskly-update-check").start(() -> {
-            UpdateCheck.Result result = updates.check();
-            SwingUtilities.invokeLater(() -> {
-                button.setText("Check now");
-                button.setEnabled(true);
-                showUpdate(result);
-            });
-        });
-    }
-
-    private void showUpdate(UpdateCheck.Result result) {
-        switch (result) {
-            case UpdateCheck.Result.UpToDate up -> Ask.tell(frame, "Up to date",
-                    "Version " + up.installed() + " is the latest one.");
-            case UpdateCheck.Result.Failed failed -> Ask.tell(frame, "Could not check",
-                    failed.reason());
-            case UpdateCheck.Result.Available available -> {
-                // Said before the download: people expect to start over, and the release
-                // is signed by the same team, so macOS keeps the consents and the model,
-                // settings and history live outside the app.
-                boolean open = Ask.confirm(frame, "Version " + available.latest() + " is out",
-                        "You have " + available.installed() + ". The download page opens in "
-                                + "your browser. Drag the new Viskly over this one: the model, "
-                                + "your settings, the history and the permissions all stay.",
-                        "Open the download page", false);
-                if (open) {
-                    open(available.page());
-                }
-            }
-        }
-    }
-
-    private void save() {
-        settings.hotkey(((ModifierKey) keySelect.getSelectedItem()).name());
-        settings.language(languageField.getText().strip());
-        settings.injectEnabled(pasteToggle.isSelected());
-        settings.historyEnabled(historyToggle.isSelected());
-        settings.restoreDelayMillis(number(restoreField.getText(), settings.restoreDelayMillis()));
-        settings.indicatorBottomMargin(
-                number(marginField.getText(), settings.indicatorBottomMargin()));
-        settings.save();
-        refresh();
-    }
-
-    /** A typo in a numeric field keeps the old value instead of throwing away the save. */
-    private int number(String text, int fallback) {
-        try {
-            return Integer.parseInt(text.strip());
-        } catch (NumberFormatException e) {
-            return fallback;
-        }
-    }
-
     // ---------- History ----------
 
     private JComponent historyPane() {
@@ -512,21 +446,62 @@ public class SettingsWindow {
                 + "that a modifier key went down or up. Accessibility works as soon as the "
                 + "switch is on, with no restart."), 24);
         permissionsPane.row(Box.createVerticalGlue(), 0);
+
+        // The answers change in System Settings, in another application, and nothing says
+        // when. While this section is in view they are read again every couple of seconds,
+        // so the card turns green under the user's eyes instead of after a reopen. The
+        // timer stops itself as soon as the section or the window is left.
+        permissionsPoll = new Timer(PERMISSIONS_POLL_MILLIS, e -> {
+            if (frame.isShowing() && section == PERMISSIONS) {
+                refreshPermissions();
+            } else {
+                permissionsPoll.stop();
+            }
+        });
         return permissionsPane;
     }
 
     /**
-     * Read on every open rather than cached. The answer changes outside this application,
-     * in System Settings, and nothing tells us when it does.
+     * Read on every open rather than cached, and off the event thread: the microphone
+     * consent is a call into AVFoundation and the Accessibility one into
+     * ApplicationServices, a few milliseconds each on a good day.
      */
     private void refreshPermissions() {
-        // The microphone is the one consent macOS prompts for, and it refuses the audio
-        // line rather than reporting a denial, so the capture opening at startup is the
-        // only evidence available here.
-        microphoneCard.granted(true);
-        accessibilityCard.granted(injector.canPaste());
+        Thread.ofVirtual().name("viskly-permissions").start(() -> {
+            MicrophoneStatus status = microphoneStatus();
+            boolean paste = injector.canPaste();
+            SwingUtilities.invokeLater(() -> showPermissions(status, paste));
+        });
+    }
 
-        boolean all = injector.canPaste();
+    /** A failed read must not leave the card saying "checking" for good. */
+    private MicrophoneStatus microphoneStatus() {
+        try {
+            return microphone.status();
+        } catch (RuntimeException e) {
+            log.warn("Could not read the microphone status", e);
+            return new MicrophoneStatus(microphone.isOpen(), microphone.activeDevice(), false,
+                    MicrophoneConsent.UNKNOWN, false);
+        }
+    }
+
+    /**
+     * The microphone card used to say "granted" whatever the truth was, on the grounds that
+     * macOS refuses the line without the consent. It does not: the line opens and delivers
+     * zeros. What is shown now is what macOS reports, and where it reports nothing, what
+     * the line and the last recording have to say.
+     */
+    private void showPermissions(MicrophoneStatus status, boolean paste) {
+        Microphones.Advice advice = Microphones.advice(status);
+        Color colour = switch (advice.level()) {
+            case OK -> Ink.OK;
+            case WAITING -> Ink.AMBER;
+            case MISSING -> Ink.ACCENT;
+        };
+        microphoneCard.state(colour, advice.badge(), advice.text(), advice.settings());
+        accessibilityCard.granted(paste);
+
+        boolean all = paste && advice.level() == Microphones.Level.OK;
         permissionsPane.heading(all ? "Both granted" : "Something is missing",
                 all ? Ink.OK : Ink.ACCENT);
     }
@@ -565,27 +540,11 @@ public class SettingsWindow {
     }
 
     private JPanel buttons(JComponent... children) {
-        JPanel panel = new JPanel();
-        panel.setOpaque(false);
-        panel.setLayout(new BoxLayout(panel, BoxLayout.X_AXIS));
-        panel.setAlignmentX(JComponent.LEFT_ALIGNMENT);
-        for (int i = 0; i < children.length; i++) {
-            if (i > 0) {
-                panel.add(Box.createHorizontalStrut(12));
-            }
-            panel.add(children[i]);
-        }
-        Pane.cap(panel, 40);
-        return panel;
+        return Parts.buttons(children);
     }
 
-    /** A single line beside a button. Anything longer belongs in a {@link Hint}. */
     private JLabel note(String text) {
-        JLabel label = new JLabel(text);
-        label.setFont(Ink.body(12));
-        label.setForeground(Ink.FAINT);
-        label.setAlignmentX(JComponent.LEFT_ALIGNMENT);
-        return label;
+        return Parts.note(text);
     }
 
     /**
@@ -602,15 +561,7 @@ public class SettingsWindow {
     }
 
     private void open(URI uri) {
-        try {
-            Desktop.getDesktop().browse(uri);
-        } catch (IOException | UnsupportedOperationException e) {
-            try {
-                new ProcessBuilder("open", uri.toString()).start();
-            } catch (IOException fallback) {
-                log.warn("Could not open {}", uri, fallback);
-            }
-        }
+        Parts.open(uri);
     }
 
     /**

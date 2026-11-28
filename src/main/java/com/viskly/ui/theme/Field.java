@@ -22,7 +22,14 @@ public class Field extends JTextField {
     private static final long serialVersionUID = 1L;
 
     private final int width;
+    private String placeholder = "";
 
+    /** A field that takes whatever width its row has left, for forms rather than settings. */
+    public Field() {
+        this("", 0);
+    }
+
+    /** @param width fixed width in pixels; zero for a field that stretches */
     public Field(String text, int width) {
         super(text);
         this.width = width;
@@ -35,19 +42,26 @@ public class Field extends JTextField {
         setBorder(BorderFactory.createEmptyBorder(8, 14, 8, 14));
     }
 
+    /** Shown while the field is empty: an example of what goes in it. */
+    public Field placeholder(String text) {
+        this.placeholder = text;
+        repaint();
+        return this;
+    }
+
     @Override
     public Dimension getPreferredSize() {
-        return new Dimension(width, 34);
+        return new Dimension(width > 0 ? width : 160, 34);
     }
 
     @Override
     public Dimension getMaximumSize() {
-        return getPreferredSize();
+        return width > 0 ? getPreferredSize() : new Dimension(Integer.MAX_VALUE, 34);
     }
 
     @Override
     public Dimension getMinimumSize() {
-        return getPreferredSize();
+        return width > 0 ? getPreferredSize() : new Dimension(60, 34);
     }
 
     @Override
@@ -55,6 +69,10 @@ public class Field extends JTextField {
         Graphics2D g2 = Draw.smooth((Graphics2D) g.create());
         Draw.fillRound(g2, Ink.SUNK, 0, 0, getWidth(), getHeight(), 9);
         Draw.strokeRound(g2, hasFocus() ? Ink.ACCENT : Ink.EDGE, 0, 0, getWidth(), getHeight(), 9);
+        if (getText().isEmpty() && !placeholder.isEmpty()) {
+            Draw.text(g2, Draw.fit(g2, placeholder, getFont(), getWidth() - 28), getFont(),
+                    Ink.FAINT, 14, getHeight() / 2);
+        }
         g2.dispose();
         super.paintComponent(g);
     }

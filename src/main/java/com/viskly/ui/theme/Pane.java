@@ -20,7 +20,7 @@ import javax.swing.JPanel;
  * One section of the window: a small labelled dot, a heading, and a column of content.
  *
  * <p>The dot is not decoration. It carries the section's state — red where something
- * needs attention, green where it does not — so the sidebar's four entries are readable
+ * needs attention, green where it does not, so the sidebar's entries are readable
  * at a glance once you are inside one of them. The heading below it says what that state
  * <em>is</em>, which is the line that actually changes: "Not installed yet" becomes
  * "Ready" when the download finishes.
@@ -117,6 +117,15 @@ public class Pane extends JPanel {
         @Override
         public Dimension getMaximumSize() {
             return new Dimension(Integer.MAX_VALUE, 16);
+        }
+
+        /**
+         * Not squeezable. When a pane holds more than the window has room for, BoxLayout
+         * shrinks whatever admits to a smaller minimum, and the label lost its top half.
+         */
+        @Override
+        public Dimension getMinimumSize() {
+            return new Dimension(0, 16);
         }
 
         @Override

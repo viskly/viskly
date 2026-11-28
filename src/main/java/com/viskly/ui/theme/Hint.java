@@ -4,12 +4,10 @@
 package com.viskly.ui.theme;
 
 import java.awt.Dimension;
-import java.awt.FontMetrics;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
 import java.awt.event.ComponentAdapter;
 import java.awt.event.ComponentEvent;
-import java.util.ArrayList;
 import java.util.List;
 
 import javax.swing.JComponent;
@@ -32,7 +30,7 @@ public class Hint extends JComponent {
 
     private static final int LINE = 18;
 
-    private final String text;
+    private String text;
 
     public Hint(String text) {
         this.text = text;
@@ -48,6 +46,13 @@ public class Hint extends JComponent {
                 revalidate();
             }
         });
+    }
+
+    /** Replaces the paragraph, for one that reports something that changes. */
+    public void text(String value) {
+        this.text = value;
+        revalidate();
+        repaint();
     }
 
     /** The height this text needs at a given width, for callers that size it themselves. */
@@ -78,21 +83,6 @@ public class Hint extends JComponent {
     }
 
     private List<String> wrap(int width) {
-        List<String> lines = new ArrayList<>();
-        FontMetrics fm = getFontMetrics(Ink.body(12));
-        StringBuilder line = new StringBuilder();
-        for (String word : text.split("\\s+")) {
-            String candidate = line.isEmpty() ? word : line + " " + word;
-            if (fm.stringWidth(candidate) > width && !line.isEmpty()) {
-                lines.add(line.toString());
-                line = new StringBuilder(word);
-            } else {
-                line = new StringBuilder(candidate);
-            }
-        }
-        if (!line.isEmpty()) {
-            lines.add(line.toString());
-        }
-        return lines;
+        return Draw.wrap(getFontMetrics(Ink.body(12)), text, width);
     }
 }

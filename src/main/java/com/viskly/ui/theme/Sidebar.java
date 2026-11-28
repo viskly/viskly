@@ -16,7 +16,7 @@ import java.util.function.Consumer;
 import javax.swing.JComponent;
 
 /**
- * The left column: the wordmark, the four sections, and the state of the application.
+ * The left column: the wordmark, the sections, and the state of the application.
  *
  * <p>It replaces a {@code JTabbedPane}, which was the single element that dated this
  * window most — its tabs are drawn by the system and take neither a colour nor a font.
