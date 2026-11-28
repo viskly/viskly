@@ -10,6 +10,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
 import javax.sound.sampled.AudioFormat;
@@ -30,32 +33,81 @@ class MicrophoneCaptureTest {
 
     private static final String USB = "USB microphone";
 
-    /** One second of buffer, so reaching the limit takes fifty reads and not five minutes. */
-    private static final VisklyProperties PROPS = new VisklyProperties(
-            Path.of("model.bin"), "pl", 0,
-            new VisklyProperties.Hotkey("RIGHT_COMMAND"),
-            new VisklyProperties.Audio(16_000, 1, 300),
-            new VisklyProperties.Inject(true, 40, 200),
-            new VisklyProperties.Ui(40),
-            new VisklyProperties.Asr(true, 96, false));
+    /**
+     * Five minutes of buffer, as shipped. The fake line delivers about a hundred times
+     * faster than a microphone, so even this fills in three seconds; with the one second
+     * these tests used to have, a test thread held up for ten milliseconds between
+     * starting a recording and stopping it found the limit reached instead of whatever it
+     * was there to see.
+     */
+    private static final VisklyProperties PROPS = props(300);
+
+    /** One second of buffer, for the test that is about the limit: fifty reads and it is there. */
+    private static final VisklyProperties BRIEF = props(1);
+
+    private static VisklyProperties props(int maxSeconds) {
+        return new VisklyProperties(
+                Path.of("model.bin"), "pl", 0,
+                new VisklyProperties.Hotkey("RIGHT_COMMAND"),
+                new VisklyProperties.Audio(16_000, maxSeconds, 300),
+                new VisklyProperties.Inject(true, 40, 200),
+                new VisklyProperties.Ui(40),
+                new VisklyProperties.Asr(true, 96, false));
+    }
+
+    private static final String READER = "viskly-mic";
 
     private final FakeInputs inputs = new FakeInputs();
     private final List<CutShort> cutShort = new CopyOnWriteArrayList<>();
+    /** The thread each cut-short report arrived on. */
+    private final List<String> reportedOn = new CopyOnWriteArrayList<>();
     private volatile String wanted = "";
     private volatile MicrophoneConsent consent = MicrophoneConsent.AUTHORIZED;
     private MicrophoneCapture microphone;
+    private ExecutorService background;
 
     private MicrophoneCapture started() {
         // Background work runs inline: what a test asserts after a call has already happened.
+        // Not for a test in which the microphone cuts a recording short: see startedOffThread.
         microphone = new MicrophoneCapture(PROPS, () -> wanted, inputs, () -> consent, Runnable::run);
         microphone.start();
         return microphone;
+    }
+
+    /**
+     * With background work on a thread of its own, as in the application. The report that
+     * a recording was cut short is promised never to arrive on the reader thread, because
+     * the session answers it by calling stopRecording(), which waits for that thread. An
+     * executor that runs inline would put it exactly there and hide a break of the promise.
+     */
+    private MicrophoneCapture startedOffThread(VisklyProperties props) {
+        background = Executors.newSingleThreadExecutor(Thread.ofPlatform().name("test-background").factory());
+        microphone = new MicrophoneCapture(props, () -> wanted, inputs, () -> consent, background);
+        microphone.start();
+        return microphone;
+    }
+
+    /** Everything handed to the background so far has run when this returns. */
+    private void settle() {
+        try {
+            background.submit(() -> { }).get(5, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            throw new AssertionError("the background work did not finish", e);
+        }
+    }
+
+    private void report(CutShort reason) {
+        reportedOn.add(Thread.currentThread().getName());
+        cutShort.add(reason);
     }
 
     @AfterEach
     void close() {
         if (microphone != null) {
             microphone.stop();
+        }
+        if (background != null) {
+            background.shutdownNow();
         }
     }
 
@@ -139,6 +191,45 @@ class MicrophoneCaptureTest {
         assertThat(microphone.status().fallback()).isFalse();
     }
 
+    @Test
+    void aChosenDeviceThatIsListedButWillNotOpenIsNotTriedAgainAfterEveryDictation() {
+        // Listed, and refusing to open: in use exclusively elsewhere, or half-connected.
+        // Every dictation used to end with the working line closed, the refusal repeated,
+        // the default opened again and a warning in the log.
+        inputs.present(USB);
+        inputs.refuse(USB);
+        wanted = USB;
+
+        started();
+
+        assertThat(microphone.status().fallback()).isTrue();
+        assertThat(inputs.attempts).containsExactly(USB, "");
+        FakeLine working = inputs.lines.getLast();
+
+        assertThat(record(60)).isNotEmpty();
+        assertThat(record(60)).isNotEmpty();
+        microphone.settingsChanged(); // a save that did not touch the microphone
+
+        assertThat(inputs.attempts).as("the refusal is remembered").containsExactly(USB, "");
+        assertThat(working.closed).as("and the line that works is left open").isFalse();
+
+        // The list of devices changed: something was plugged in or out, worth one more try.
+        inputs.present("Webcam");
+        record(60);
+        assertThat(inputs.attempts).containsExactly(USB, "", USB, "");
+        record(60);
+        assertThat(inputs.attempts).as("refused again, remembered again").hasSize(4);
+
+        // Choosing it again in the settings is a fresh start as well.
+        wanted = "Webcam";
+        microphone.settingsChanged();
+        inputs.allow(USB);
+        wanted = USB;
+        microphone.settingsChanged();
+        assertThat(microphone.activeDevice()).isEqualTo(USB);
+        assertThat(microphone.status().fallback()).isFalse();
+    }
+
     // ---------- recording ----------
 
     @Test
@@ -168,18 +259,24 @@ class MicrophoneCaptureTest {
 
     @Test
     void reachingTheLimitStopsTheLineKeepsTheAudioAndSaysSo() {
-        started();
+        startedOffThread(BRIEF);
         FakeLine line = inputs.lines.getLast();
 
-        microphone.startRecording(cutShort::add);
+        microphone.startRecording(this::report);
         await(() -> !cutShort.isEmpty());
 
         assertThat(cutShort).containsExactly(CutShort.LIMIT);
+        assertThat(reportedOn).as("never on the reader, which the answer waits for").doesNotContain(READER);
         assertThat(line.started).as("no longer listening").isFalse();
         assertThat(microphone.level()).isZero();
         assertThat(microphone.stopRecording()).as("everything up to the limit").hasSize(16_000);
+        settle();
 
-        assertThat(record(100)).as("and the next dictation works").isNotEmpty();
+        // Only that it records again: with a second of buffer the limit may come round
+        // once more before this thread gets to stop it.
+        assertThat(microphone.startRecording(this::report)).isTrue();
+        await(() -> microphone.recordedMillis() >= 100);
+        assertThat(microphone.stopRecording()).as("and the next dictation works").isNotEmpty();
     }
 
     @Test
@@ -242,15 +339,17 @@ class MicrophoneCaptureTest {
     void aDeviceLostInMidSentenceKeepsWhatWasSaidAndRecoversForTheNext() {
         inputs.present(USB);
         wanted = USB;
-        started();
+        startedOffThread(PROPS);
 
-        microphone.startRecording(cutShort::add);
+        microphone.startRecording(this::report);
         await(() -> microphone.recordedMillis() >= 100);
         inputs.unplug(USB);
         await(() -> !cutShort.isEmpty());
 
         assertThat(cutShort).containsExactly(CutShort.DEVICE_LOST);
+        assertThat(reportedOn).as("never on the reader, which the answer waits for").doesNotContain(READER);
         assertThat(microphone.stopRecording().length).isGreaterThanOrEqualTo(1_600);
+        settle(); // the line is replaced in the background, after the recording is handed over
 
         assertThat(microphone.isOpen()).isTrue();
         assertThat(microphone.activeDevice()).isEmpty();
@@ -259,15 +358,17 @@ class MicrophoneCaptureTest {
 
     @Test
     void whenTheOnlyInputGoesAwayTheRecordingEndsInsteadOfSpinning() {
-        started();
+        startedOffThread(PROPS);
         inputs.defaultAvailable = false;
         inputs.lines.getLast().dead = true;
 
-        microphone.startRecording(cutShort::add);
+        microphone.startRecording(this::report);
         await(() -> !cutShort.isEmpty());
 
         assertThat(cutShort).containsExactly(CutShort.DEVICE_LOST);
+        assertThat(reportedOn).doesNotContain(READER);
         assertThat(microphone.stopRecording()).isEmpty();
+        settle();
         assertThat(microphone.isOpen()).isFalse();
     }
 
@@ -377,6 +478,9 @@ class MicrophoneCaptureTest {
         private final CopyOnWriteArrayList<String> listed = new CopyOnWriteArrayList<>();
         private final List<String> deadNames = new CopyOnWriteArrayList<>();
         private final List<String> opened = new CopyOnWriteArrayList<>();
+        /** Every call to open, the ones that failed included. */
+        private final List<String> attempts = new CopyOnWriteArrayList<>();
+        private final List<String> refusing = new CopyOnWriteArrayList<>();
         private final CopyOnWriteArrayList<FakeLine> lines = new CopyOnWriteArrayList<>();
         private volatile boolean defaultAvailable = true;
 
@@ -385,6 +489,15 @@ class MicrophoneCaptureTest {
             for (String name : names) {
                 listed.addIfAbsent(name);
             }
+        }
+
+        /** Stays listed and cannot be opened. */
+        void refuse(String name) {
+            refusing.add(name);
+        }
+
+        void allow(String name) {
+            refusing.remove(name);
         }
 
         /** Gone from the list, and every line open on it stops delivering. */
@@ -406,8 +519,12 @@ class MicrophoneCaptureTest {
 
         @Override
         public InputLine open(String name, AudioFormat format, int bufferBytes) throws LineUnavailableException {
+            attempts.add(name);
             if (name.isEmpty() ? !defaultAvailable : !listed.contains(name)) {
                 throw new LineUnavailableException("no input named '" + name + "'");
+            }
+            if (refusing.contains(name)) {
+                throw new LineUnavailableException("line with format not supported");
             }
             FakeLine line = new FakeLine(name);
             line.dead = deadNames.contains(name);

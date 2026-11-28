@@ -34,6 +34,10 @@ import com.viskly.settings.Settings;
  * on the wrong microphone. The line is opened again when the setting changes, and when a
  * device is found to have left or come back. All of that happens between dictations and
  * off the hotkey thread; a recording in progress keeps the line it started with.
+ *
+ * <p>The name of a device is in the log at DEBUG only. "Jan's AirPods" is a person's name,
+ * and the log is what people attach to bug reports: INFO and above say "the chosen input"
+ * or "the system default".
  */
 @Component
 public class MicrophoneCapture implements SmartLifecycle, DisposableBean, AudioLevel, Recorder {
@@ -62,6 +66,14 @@ public class MicrophoneCapture implements SmartLifecycle, DisposableBean, AudioL
      * each one.
      */
     private volatile String lost = "";
+    /**
+     * A chosen device that is listed and would not open, and the list it was refused
+     * under. It is not tried again until that list changes or another device is chosen.
+     * Without this every dictation ended with the working line closed, the refusal
+     * repeated, the default opened again and a warning in the log.
+     */
+    private volatile String refused = "";
+    private volatile List<String> refusedAmong = List.of();
     private volatile boolean lineDied;
     private volatile boolean lastRecordingSilent;
 
@@ -156,19 +168,23 @@ public class MicrophoneCapture implements SmartLifecycle, DisposableBean, AudioL
         if (!name.equals(requested)) {
             // A new choice is a fresh start, also for a device that failed earlier.
             lost = "";
+            refused = "";
         }
         requested = name;
         int bufferBytes = format.getFrameSize() * props.audio().sampleRate() / 10; // ~100 ms
 
         InputLine opened = null;
         boolean missed = false;
-        if (!name.isEmpty() && !name.equals(lost)) {
+        if (!name.isEmpty() && !name.equals(lost) && !name.equals(refused)) {
             try {
                 opened = inputs.open(name, format, bufferBytes);
             } catch (LineUnavailableException | RuntimeException e) {
-                log.warn("The microphone \"{}\" is not available ({}), using the system default",
-                        name, e.getMessage());
+                // The exception's message can carry the device name; it goes with it.
+                log.warn("The chosen microphone is not available, using the system default");
+                log.debug("The microphone \"{}\" is not available ({})", name, e.getMessage());
                 missed = true;
+                refused = name;
+                refusedAmong = present();
             }
         } else if (!name.isEmpty()) {
             missed = true;
@@ -190,7 +206,17 @@ public class MicrophoneCapture implements SmartLifecycle, DisposableBean, AudioL
         lineDied = false;
         if (opened != null) {
             log.info("Microphone ready: {}, {} Hz, mono, 16 bit",
-                    openedName.isEmpty() ? "system default" : openedName, props.audio().sampleRate());
+                    openedName.isEmpty() ? "the system default" : "the chosen input", props.audio().sampleRate());
+            log.debug("The input is \"{}\"", openedName);
+        }
+    }
+
+    /** The devices listed right now; empty when they cannot be listed. */
+    private List<String> present() {
+        try {
+            return List.copyOf(inputs.names(format));
+        } catch (RuntimeException e) {
+            return List.of();
         }
     }
 
@@ -224,9 +250,13 @@ public class MicrophoneCapture implements SmartLifecycle, DisposableBean, AudioL
                 if (!lost.isEmpty() && !present.contains(lost)) {
                     lost = "";
                 }
+                if (!refused.isEmpty() && !present.equals(refusedAmong)) {
+                    // Something was plugged in or out since the refusal: worth one more try.
+                    refused = "";
+                }
                 boolean gone = !using.isEmpty() && !present.contains(using);
                 boolean back = !want.isEmpty() && !want.equals(using) && !want.equals(lost)
-                        && present.contains(want);
+                        && !want.equals(refused) && present.contains(want);
                 reopen = gone || back;
             }
             if (!reopen) {
@@ -383,8 +413,9 @@ public class MicrophoneCapture implements SmartLifecycle, DisposableBean, AudioL
             if (reader != me) {
                 return null;
             }
-            log.warn("The microphone {} delivered nothing, opening another input",
-                    device.isEmpty() ? "(system default)" : "\"" + device + "\"");
+            log.warn("The microphone ({}) delivered nothing, opening another input",
+                    device.isEmpty() ? "the system default" : "the chosen input");
+            log.debug("The input that delivered nothing is \"{}\"", device);
             if (!device.isEmpty()) {
                 lost = device;
             }
