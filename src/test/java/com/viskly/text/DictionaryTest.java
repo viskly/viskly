@@ -99,6 +99,35 @@ class DictionaryTest {
     }
 
     @Test
+    void anAcronymOrAShortWordIsNotForcedOntoEveryWordSpelledLikeIt() throws IOException {
+        // Each of these is also an ordinary word, in English or in Polish. Fixing their
+        // case turned every "it" into "IT".
+        Dictionary dictionary = loadFrom("IT\nUS\nTO\nON\nPO\nWord\nGo\n");
+
+        String text = "Tell us about it: to go on, word by word. Po co to?";
+        assertThat(dictionary.apply(text)).isSameAs(text);
+        assertThat(dictionary.hint()).as("the model is still told to expect them")
+                .isEqualTo("IT, US, TO, ON, PO, Word, Go");
+        assertThat(dictionary.entries()).hasSize(7);
+    }
+
+    @Test
+    void aSpellingThatCannotBeAnOrdinaryWordStillFixesTheCasing() throws IOException {
+        Dictionary dictionary = loadFrom("PostgreSQL\nViskly\nKraków\niOS\nNew York\nKUBERNETES\n");
+
+        assertThat(dictionary.apply("postgresql and Postgresql, viskly, w krakowie i kraków, ios, new york, kubernetes"))
+                .isEqualTo("PostgreSQL and PostgreSQL, Viskly, w krakowie i Kraków, iOS, New York, KUBERNETES");
+    }
+
+    @Test
+    void aRuleIsAppliedHoweverShortOrCapitalItIs() throws IOException {
+        // Written as a rule, it is what its author asked for, word for word.
+        Dictionary dictionary = loadFrom("it\tIT\nus\tUS\n");
+
+        assertThat(dictionary.apply("it is us")).isEqualTo("IT is US");
+    }
+
+    @Test
     void theLaterOfTwoLinesForTheSamePhraseWins() throws IOException {
         Dictionary dictionary = loadFrom("kuba\tCuba\nKuba\tKuba Nowak\n");
 
@@ -131,6 +160,55 @@ class DictionaryTest {
 
         assertThat(dictionary.entries()).hasSize(2);
         assertThat(dictionary.apply("viskly")).isEqualTo("Viskly");
+    }
+
+    @Test
+    void savingOverAFileThatIsNotUtf8KeepsTheOriginalBytesBesideIt() throws IOException {
+        // "Łódź" and "żółw" as Windows-1250 writes them. Read as UTF-8 they come out with
+        // replacement characters, and the first save used to write those over the file.
+        byte[] original = {(byte) 0xA3, (byte) 0xF3, 'd', (byte) 0x9F, '\n',
+                (byte) 0xBF, (byte) 0xF3, (byte) 0xB3, 'w', '\n', 'V', 'i', 's', 'k', 'l', 'y', '\n'};
+        Files.write(file(), original);
+        Dictionary dictionary = new Dictionary(file());
+        Path backup = dir.resolve("dictionary.tsv.bak");
+        assertThat(backup).as("nothing is written until there is something to save").doesNotExist();
+
+        dictionary.add("", "Kraków");
+
+        assertThat(Files.readAllBytes(backup)).isEqualTo(original);
+        assertThat(Files.readString(file())).endsWith("Viskly\nKraków\n");
+
+        // Once: the file is UTF-8 now, and a second save has nothing left to protect.
+        dictionary.add("", "Gdańsk");
+        assertThat(Files.readAllBytes(backup)).isEqualTo(original);
+        try (var files = Files.list(dir)) {
+            assertThat(files).containsExactlyInAnyOrder(file(), backup);
+        }
+    }
+
+    @Test
+    void anEarlierBackupIsNeverWrittenOver() throws IOException {
+        Path backup = dir.resolve("dictionary.tsv.bak");
+        Files.writeString(backup, "the one from last time");
+        byte[] original = {(byte) 0xA3, (byte) 0xF3, 'd', (byte) 0x9F, '\n'};
+        Files.write(file(), original);
+        Dictionary dictionary = new Dictionary(file());
+
+        dictionary.add("", "Kraków");
+
+        assertThat(Files.readString(backup)).isEqualTo("the one from last time");
+        assertThat(Files.readAllBytes(dir.resolve("dictionary.tsv.bak2"))).isEqualTo(original);
+    }
+
+    @Test
+    void aFileInUtf8IsSavedWithoutABackup() throws IOException {
+        Dictionary dictionary = loadFrom("\uFEFFŁódź\n");
+
+        dictionary.add("", "Kraków");
+
+        try (var files = Files.list(dir)) {
+            assertThat(files).containsExactly(file());
+        }
     }
 
     @Test
@@ -172,14 +250,14 @@ class DictionaryTest {
 
         dictionary.add("", "Viskly");
         dictionary.add("whisper flow", "Wispr Flow");
-        dictionary.add(null, "Żółć");
+        dictionary.add(null, "Żółkiew");
 
         Dictionary reloaded = new Dictionary(file());
         assertThat(reloaded.entries()).containsExactly(
-                new Entry("", "Viskly"), new Entry("whisper flow", "Wispr Flow"), new Entry("", "Żółć"));
+                new Entry("", "Viskly"), new Entry("whisper flow", "Wispr Flow"), new Entry("", "Żółkiew"));
         assertThat(reloaded.entries().get(0).isTerm()).isTrue();
         assertThat(reloaded.entries().get(1).isTerm()).isFalse();
-        assertThat(reloaded.apply("viskly, whisper flow, żółć")).isEqualTo("Viskly, Wispr Flow, Żółć");
+        assertThat(reloaded.apply("viskly, whisper flow, żółkiew")).isEqualTo("Viskly, Wispr Flow, Żółkiew");
         assertThat(reloaded.file()).isEqualTo(file());
         assertThat(dir.resolve("dictionary.tsv.new")).doesNotExist();
     }

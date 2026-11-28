@@ -199,12 +199,28 @@ public class Snippets {
         return normalise(snippet.trigger()).isEmpty() || snippet.text().isBlank() ? null : snippet;
     }
 
-    /** What is compared: lower case, single spaces, no punctuation at the end. */
+    /**
+     * What is compared: lower case, single spaces, no punctuation at the end.
+     *
+     * <p>The end is found by walking back from it. As a regular expression anchored with
+     * {@code $} it was tried again from every character of every run of dots and spaces
+     * that was not at the end, which is quadratic: a model stuck on one token writes
+     * exactly such a run, and 80,000 characters of it held the dictation for two minutes.
+     */
     static String normalise(String spoken) {
-        return spoken.strip()
-                .replaceAll("[\\s.,!?…]+$", "")
+        int end = spoken.length();
+        while (end > 0 && trailing(spoken.charAt(end - 1))) {
+            end--;
+        }
+        return spoken.substring(0, end).strip()
                 .replaceAll("\\s+", " ")
                 .toLowerCase(Locale.ROOT);
+    }
+
+    /** White space, and the marks a model ends a sentence with whether or not one was spoken. */
+    private static boolean trailing(char c) {
+        return Character.isWhitespace(c)
+                || c == '.' || c == ',' || c == '!' || c == '?' || c == '…';
     }
 
     static String escape(String text) {

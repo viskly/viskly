@@ -4,11 +4,13 @@
 package com.viskly.text;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 
@@ -53,6 +55,30 @@ class SnippetsTest {
         assertThat(snippets.expand("  MY  ADDRESS?! ")).contains("ul. Długa 5, 31-147 Kraków");
         assertThat(snippets.expand("My address...")).contains("ul. Długa 5, 31-147 Kraków");
         assertThat(snippets.expand("my address,")).contains("ul. Długa 5, 31-147 Kraków");
+    }
+
+    @Test
+    void aLongRunOfPunctuationInTheMiddleOfATranscriptCostsNoTime() throws IOException {
+        Snippets snippets = loadFrom("my address\tul. Długa 5\n");
+        // A model stuck on one token writes this. As a regular expression anchored at the
+        // end, stripping the tail tried again from every position of the run: 80,000
+        // characters took two minutes, with the session's thread inside it.
+        String stuck = "so" + "... ".repeat(25_000) + "on";
+        assertThat(stuck.length()).isEqualTo(100_004);
+
+        assertTimeoutPreemptively(Duration.ofSeconds(5), () -> {
+            assertThat(snippets.expand(stuck)).isEmpty();
+            assertThat(Snippets.normalise(stuck)).startsWith("so... ...").endsWith("... on");
+            assertThat(Snippets.normalise("My  Address" + " .!?…,\t".repeat(20_000))).isEqualTo("my address");
+        });
+    }
+
+    @Test
+    void onlyTheEndOfWhatWasSaidLosesItsPunctuation() {
+        assertThat(Snippets.normalise("  Dr. Who?  ")).isEqualTo("dr. who");
+        assertThat(Snippets.normalise("...")).isEmpty();
+        assertThat(Snippets.normalise("")).isEmpty();
+        assertThat(Snippets.normalise("a\n\tb …")).isEqualTo("a b");
     }
 
     @Test

@@ -27,6 +27,10 @@ import org.springframework.stereotype.Component;
  * {@link #apply} corrects what it still got wrong. Neither needs anything but string
  * matching, so the same recording always comes out the same.
  *
+ * <p>Every entry is in the hint. Not every entry is used for the correction: a plain term
+ * that could just as well be an ordinary word is left out of it, see
+ * {@link Entry#correctsCase()}.
+ *
  * <p>The file is plain text so that it can be edited, diffed and carried to another Mac
  * without this application.
  */
@@ -48,6 +52,54 @@ public class Dictionary {
 
         public boolean isTerm() {
             return heard.isEmpty();
+        }
+
+        /** A plain term shorter than this is too likely to be an ordinary word as well. */
+        static final int UNMISTAKABLE_LETTERS = 5;
+
+        /**
+         * Whether {@link Dictionary#apply} may rewrite the transcript's spelling of this
+         * entry to the stored one.
+         *
+         * <p>A rule always: it says in so many words what to replace with what. A plain
+         * term only says how a word is spelled, and matching it in any case rewrote every
+         * word that happens to be spelled the same: with the acronym "IT" in the
+         * dictionary every "it" became "IT", and the same for "US", for the Polish "TO",
+         * "ON" and "PO", for a product called "Word". So a plain term corrects the casing
+         * only when it cannot reasonably be an ordinary word:
+         * <ul>
+         *   <li>it is more than one word ("New York"), or</li>
+         *   <li>it has a capital somewhere other than at the start next to a small letter
+         *       ("PostgreSQL", "iPhone", "iOS"): nobody writes an ordinary word that
+         *       way, or</li>
+         *   <li>it has at least {@link #UNMISTAKABLE_LETTERS} letters ("Viskly",
+         *       "Kraków", "kubectl"). Short words are where the collisions are; this is
+         *       a line drawn by the examples, not a law.</li>
+         * </ul>
+         * Anything else, "IT" or "Word", still reaches the model through the hint, which
+         * is where an acronym is decided anyway. Whoever wants it forced writes a rule:
+         * {@code it<TAB>IT}.
+         */
+        boolean correctsCase() {
+            if (!isTerm()) {
+                return true;
+            }
+            if (written.chars().anyMatch(Character::isWhitespace)) {
+                return true;
+            }
+            int letters = 0;
+            boolean lower = false;
+            boolean innerUpper = false;
+            for (int i = 0; i < written.length(); ) {
+                int c = written.codePointAt(i);
+                if (Character.isLetter(c)) {
+                    letters++;
+                    lower |= Character.isLowerCase(c);
+                    innerUpper |= i > 0 && Character.isUpperCase(c);
+                }
+                i += Character.charCount(c);
+            }
+            return (lower && innerUpper) || letters >= UNMISTAKABLE_LETTERS;
         }
 
         /** What is looked for in the transcript. */
@@ -185,7 +237,8 @@ public class Dictionary {
 
     /**
      * Rewrites every whole-word occurrence of an entry, whatever its case, to the stored
-     * spelling.
+     * spelling. Plain terms that could be ordinary words take no part; see
+     * {@link Entry#correctsCase()}.
      *
      * <p>One pass over the text with all entries in a single pattern, never one pass per
      * entry: what a rule has written is behind the cursor and cannot be matched again, by
@@ -269,6 +322,7 @@ public class Dictionary {
     }
 
     private void compile() {
+        List<Entry> entries = this.entries.stream().filter(Entry::correctsCase).toList();
         if (entries.isEmpty()) {
             pattern = null;
             replacements = List.of();

@@ -4,6 +4,9 @@
 package com.viskly.text;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -38,6 +41,12 @@ final class TsvFile {
     private final List<String> header;
     private List<String> lines = List.of();
     private Stamp seen;
+    /**
+     * The file on disk is not UTF-8, so {@link #lines} holds replacement characters where
+     * its letters were. Writing them back would be the end of those letters; see
+     * {@link #write}.
+     */
+    private boolean lossy;
 
     /**
      * @param header comment lines put at the top when the file is first created, so that
@@ -89,10 +98,26 @@ final class TsvFile {
             return List.of();
         }
         try {
-            // Decoded by hand rather than with Files.readAllLines, which throws on the
-            // first byte that is not UTF-8. A file saved in another encoding by some editor
-            // loses the odd letter here, not every entry in it.
-            String text = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
+            byte[] bytes = Files.readAllBytes(file);
+            String text;
+            try {
+                text = StandardCharsets.UTF_8.newDecoder()
+                        .onMalformedInput(CodingErrorAction.REPORT)
+                        .onUnmappableCharacter(CodingErrorAction.REPORT)
+                        .decode(ByteBuffer.wrap(bytes)).toString();
+                lossy = false;
+            } catch (CharacterCodingException e) {
+                // Saved in another encoding by some editor, Windows-1250 as likely as
+                // any. Which one cannot be told from the bytes, so none is guessed: the
+                // file is read as UTF-8 all the same and loses the odd letter here, not
+                // every entry in it. What it must not lose is those letters on disk.
+                text = new String(bytes, StandardCharsets.UTF_8);
+                if (!lossy) {
+                    log.warn("{} is not UTF-8: some letters in it cannot be read. Save it as UTF-8 "
+                            + "in your editor; until then it is copied aside before Viskly changes it", file);
+                }
+                lossy = true;
+            }
             if (text.startsWith("﻿")) {
                 text = text.substring(1); // a byte order mark would glue itself to the first entry
             }
@@ -115,6 +140,12 @@ final class TsvFile {
         content.addAll(next);
         try {
             Files.createDirectories(file.getParent());
+            if (lossy) {
+                // The lines about to be written carry replacement characters where the
+                // file has letters this could not read. The first save from the settings
+                // window used to put those over the original for good.
+                keepOriginal();
+            }
             // Written beside the real file and moved over it, as Settings.save() does: a
             // crash mid-write leaves the previous file, not half of the new one.
             Path beside = file.resolveSibling(file.getFileName() + ".new");
@@ -126,6 +157,25 @@ final class TsvFile {
         }
         lines = List.copyOf(content);
         seen = stamp();
+        lossy = false; // what is on disk now is what was just written, in UTF-8
         return true;
+    }
+
+    /**
+     * Copies the file as it is to {@code <name>.bak} before it is replaced, or to
+     * {@code .bak2}, {@code .bak3} when that name is taken: an earlier backup is somebody's
+     * original too. Throws when the copy cannot be made, and the write is then given up,
+     * since the bytes on disk are the only ones there are.
+     */
+    private void keepOriginal() throws IOException {
+        if (!Files.isRegularFile(file)) {
+            return;
+        }
+        Path backup = file.resolveSibling(file.getFileName() + ".bak");
+        for (int n = 2; Files.exists(backup); n++) {
+            backup = file.resolveSibling(file.getFileName() + ".bak" + n);
+        }
+        Files.copy(file, backup, StandardCopyOption.COPY_ATTRIBUTES);
+        log.warn("{} was not UTF-8. It has been kept unchanged as {} before being rewritten", file, backup);
     }
 }
