@@ -109,4 +109,23 @@ final class Parts {
             log.warn("Could not show {}", file, e);
         }
     }
+
+    /**
+     * Opens a folder in Finder. One that does not exist yet, as the models folder before
+     * the first download, opens the nearest folder above it that does.
+     */
+    static void folder(Path folder) {
+        Path existing = folder.toAbsolutePath();
+        while (existing != null && !Files.isDirectory(existing)) {
+            existing = existing.getParent();
+        }
+        if (existing == null) {
+            return;
+        }
+        try {
+            new ProcessBuilder("/usr/bin/open", existing.toString()).start();
+        } catch (IOException e) {
+            log.warn("Could not open {}", existing, e);
+        }
+    }
 }
