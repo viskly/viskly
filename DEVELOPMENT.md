@@ -63,7 +63,7 @@ Everything Viskly keeps is under `~/.viskly`:
 | `history.db` | the dictations, SQLite |
 | `dictionary.tsv` | the dictionary; the format is in the comment lines at the top |
 | `snippets.tsv` | the snippets; likewise |
-| `models/` | a model of one file under its own name, a model of several in a folder named by its id, a download in progress as `<file>.part` |
+| `models/` | a model of one file under its own name, a model of several in a folder named by its id, a download in progress as `<file>.part`, a copy from disk in progress as `<file>.incoming` |
 
 ## Conventions
 
@@ -212,11 +212,21 @@ Every one of these was hit for real. They fail silently, which is why they are l
   frames (`MIN_AUDIO_CONTEXT`), applied before the rounding to a multiple of 4 above.
   Longer ones do not need it and would pay for it; the measurements are in
   [docs/models.md](docs/models.md).
+- **An engine that returns an empty string is saying "silence".** A failure has to be a
+  `TranscriptionFailed`: a non-zero `whisper_full`, a native exception, a `LinkageError`,
+  no model in memory. For a long time all of those came back as `""`, which the session
+  can only read as "Nothing heard", or as a dead microphone when the room was quiet. The
+  case that showed it: out of memory, Metal refuses every command buffer and `whisper_full`
+  returns -6 within milliseconds, for every dictation. The session maps the exception to
+  `DictationDiscarded(ERROR)` with the reason in `detail`; an `Error` anywhere on that
+  path still disarms Escape and publishes the same event before it is thrown on.
 - **Parakeet gets worse the longer the clip.** It was trained on short utterances and has
   no windowing of its own, so decoded whole, a long recording loses accuracy and uses more
-  memory. `SherpaOnnxEngine` therefore cuts anything longer than 20 s into pieces of 15 to
+  memory. `SherpaOnnxEngine` therefore cuts anything longer than 21 s into pieces of 15 to
   20 s with `AudioChunker`, which looks for the quietest point near each cut so it does not
-  land inside a word. whisper.cpp needs none of this: it walks long audio in 30-second
+  land inside a word. The last piece may be up to a second longer, so that no piece is
+  ever a tail of a few tens of milliseconds; a piece that fails to decode is left out and
+  logged, and the dictation fails only when every piece did. whisper.cpp needs none of this: it walks long audio in 30-second
   windows by itself.
 - **sherpa-onnx is upstream's prebuilt binaries, re-signed by us.** It is not on Maven
   Central, so the pom fetches the Java jar and the native jar for the building machine's
@@ -252,7 +262,7 @@ Ports with adapters at every edge; everything else is portable and testable with
 com.viskly
 ├─ session/
 │  ├─ DictationSession         state machine IDLE → RECORDING → TRANSCRIBING → DELIVERING
-│  ├─ TapGesture               pure: hold to talk, or double-tap to latch hands-free
+│  ├─ TapGesture               pure: hold to talk, or two taps to latch hands-free
 │  ├─ SessionEvents            what the session publishes
 │  ├─ InjectionSink            listener: paste, or clipboard only
 │  ├─ ConsoleSink              listener: the log

@@ -122,7 +122,9 @@ progress and speed, one at a time. An interrupted one keeps what arrived: it tri
 by itself a few times on a connection that drops, and after that Resume continues from
 where it stopped. Use switches to an installed model in a few seconds without a restart;
 if the new one will not load, the card says why and the previous one stays in use. Delete
-frees the disk space of any model but the one in use.
+frees the disk space of any model but the one in use, being loaded or being downloaded. A
+file you add is copied in and never replaces one that is already there: when the name is
+taken by a different file, the copy is called `name-2.bin`.
 
 **General.** Shortcut, hands-free on or off, microphone (the system default or an input
 by name), language (a list, with Auto-detect), whether to paste, how long to wait before
@@ -137,7 +139,11 @@ a tilde.
 **Dictionary.** Names and terms the model keeps getting wrong, in
 `~/.viskly/dictionary.tsv`. An entry is either a spelling ("Viskly") or a rule: what the
 model writes, and what you mean. Whisper models are told the spellings before they listen;
-whole-word matches are corrected afterwards for every model.
+whole-word matches are corrected afterwards for every model. A rule is applied to every
+match, whatever its case. A spelling fixes the case only where it cannot be mistaken for
+an ordinary word: several words, a capital in the middle ("PostgreSQL", "iPhone"), or five
+letters and more ("Viskly"). A short one such as "IT" or "Word" is only told to the model,
+or every "it" would come out as "IT"; write it as a rule if you want it forced.
 
 **Snippets.** A spoken phrase that stands for a longer text, in `~/.viskly/snippets.tsv`:
 say "my address", get the address. In the text, `{{date}}` and `{{time}}` become the
@@ -157,7 +163,9 @@ never reports a missing consent to the application by itself; this section is wh
 becomes visible.
 
 Both `.tsv` files are plain text and safe to edit by hand; the format is explained in the
-comment lines Viskly writes at the top of each.
+comment lines Viskly writes at the top of each. Save them as UTF-8. One that is not is
+still read, minus the letters that do not survive, and is copied to `<name>.bak` unchanged
+before Viskly writes to it for the first time.
 
 ## Using it
 
@@ -169,7 +177,10 @@ frontmost window.
 
 **Double-tap the shortcut for hands-free.** Tap it twice and let go: the recording keeps
 running with no key held, and the pill says which key finishes it. Press the shortcut once
-more to transcribe. A single tap on its own is discarded as too short.
+more to transcribe. Both taps have to be taps: each shorter than 300 ms, the second
+starting within 400 ms of the first. If you keep the second press down instead, it is an
+ordinary dictation that began with the first tap and ends when you let go. A single tap on
+its own is discarded as too short.
 
 **Escape cancels**, while recording and while the model is still transcribing. Nothing is
 pasted. It needs the Accessibility consent, like pasting.
@@ -189,10 +200,10 @@ caption in these cases:
 | Microphone lost, release the key | the input went away with the key held |
 | Still transcribing, Esc cancels | the shortcut was pressed while the previous dictation is with the model (without Accessibility: Still transcribing) |
 | Too short | under 300 ms, or a lone tap |
-| Nothing heard | the model returned no text |
+| Nothing heard | the model ran and returned no text |
 | No sound from the microphone | every sample was zero: muted input, or no consent |
 | Nothing to paste | the clean-up removed everything |
-| Could not transcribe, see the log | the model failed |
+| Could not transcribe, see the log | the model could not be run: an error in the speech runtime, the Mac out of memory, or no model in memory |
 
 **The menu bar icon has three colours.** Grey: ready. Red: a dictation is in progress,
 recording or transcribing. Amber: something dictation needs is missing, which is one of a
