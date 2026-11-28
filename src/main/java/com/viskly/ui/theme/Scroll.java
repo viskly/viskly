@@ -34,12 +34,31 @@ public final class Scroll {
                 JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
         pane.setOpaque(false);
         pane.getViewport().setOpaque(false);
+        bar(pane);
+        return pane;
+    }
+
+    /**
+     * For a {@link Column}, with the bar's eight pixels reserved whether or not there is
+     * anything to scroll. Otherwise every card in the pane gets narrower at the moment the
+     * list under it grows past the window, which reads as the layout breaking.
+     */
+    public static JScrollPane of(Column column) {
+        JScrollPane pane = of((JComponent) column);
+        pane.setVerticalScrollBarPolicy(JScrollPane.VERTICAL_SCROLLBAR_ALWAYS);
+        return pane;
+    }
+
+    /**
+     * The bar alone, for a scroll pane this class did not create: the one inside a
+     * dropdown's popup belongs to the combo box delegate and keeps its own background.
+     */
+    public static void bar(JScrollPane pane) {
         pane.setBorder(BorderFactory.createEmptyBorder());
         pane.getVerticalScrollBar().setUnitIncrement(18);
         pane.getVerticalScrollBar().setUI(new Bar());
         pane.getVerticalScrollBar().setOpaque(false);
         pane.getVerticalScrollBar().setPreferredSize(new Dimension(8, 0));
-        return pane;
     }
 
     private static final class Bar extends BasicScrollBarUI {

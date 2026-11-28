@@ -12,6 +12,7 @@ import java.awt.Graphics2D;
 import java.awt.BasicStroke;
 
 import javax.swing.BorderFactory;
+import javax.swing.DefaultComboBoxModel;
 import javax.swing.DefaultListCellRenderer;
 import javax.swing.Icon;
 import javax.swing.JButton;
@@ -19,6 +20,7 @@ import javax.swing.JComboBox;
 import javax.swing.JComponent;
 import javax.swing.JLabel;
 import javax.swing.JList;
+import javax.swing.JScrollPane;
 import javax.swing.plaf.basic.BasicComboBoxUI;
 import javax.swing.plaf.basic.BasicComboPopup;
 import javax.swing.plaf.basic.ComboPopup;
@@ -38,6 +40,8 @@ public class Select<T> extends JComboBox<T> {
 
     private static final long serialVersionUID = 1L;
 
+    private int width = 200;
+
     public Select(T[] items, T selected, java.util.function.Function<T, String> label) {
         this(items, selected, label, null);
     }
@@ -54,6 +58,8 @@ public class Select<T> extends JComboBox<T> {
         setBorder(BorderFactory.createEmptyBorder());
         setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
         setFont(Ink.body(13));
+        // Thirty languages in a list of eight rows is a lot of scrolling for one choice.
+        setMaximumRowCount(12);
         setUI(new DarkUi());
         setRenderer(new DefaultListCellRenderer() {
             private static final long serialVersionUID = 1L;
@@ -77,9 +83,34 @@ public class Select<T> extends JComboBox<T> {
         });
     }
 
+    /** For lists whose entries are longer than a key name, such as device names. */
+    public Select<T> wide(int pixels) {
+        this.width = pixels;
+        revalidate();
+        return this;
+    }
+
+    /**
+     * Replaces the list. Some lists are not known when the window is built: the input
+     * devices take a few hundred milliseconds to enumerate and arrive later.
+     */
+    public void items(java.util.List<T> items, T selected) {
+        DefaultComboBoxModel<T> model = new DefaultComboBoxModel<>();
+        items.forEach(model::addElement);
+        setModel(model);
+        setSelectedItem(selected);
+        repaint();
+    }
+
+    /** The selected entry, typed. Null only for an empty list. */
+    @SuppressWarnings("unchecked")
+    public T chosen() {
+        return (T) getSelectedItem();
+    }
+
     @Override
     public Dimension getPreferredSize() {
-        return new Dimension(200, 34);
+        return new Dimension(width, 34);
     }
 
     @Override
@@ -122,6 +153,11 @@ public class Select<T> extends JComboBox<T> {
             JComponent scroller = (JComponent) popup.getComponent(0);
             scroller.setBorder(BorderFactory.createEmptyBorder());
             scroller.setBackground(Ink.RAISE);
+            if (scroller instanceof JScrollPane pane) {
+                // A list longer than the popup would otherwise bring back the system's
+                // light scroll bar, inside the one dark list that has no room for it.
+                Scroll.bar(pane);
+            }
             return popup;
         }
 
