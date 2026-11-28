@@ -144,6 +144,20 @@ class RecordingIndicatorTest {
                 .isEqualTo("Microphone lost, release the key");
     }
 
+    @Test
+    void theBusyCaptionMentionsEscapeOnlyWhenEscapeWouldBeHeard() {
+        assertThat(RecordingIndicator.busyCaption(true)).isEqualTo("Still transcribing, Esc cancels");
+        assertThat(RecordingIndicator.busyCaption(false)).isEqualTo("Still transcribing");
+
+        meter.set(Phase.HANDS_FREE, RecordingIndicator.handsFreeCaption("RIGHT_COMMAND"));
+        int handsFree = meter.getPreferredSize().width;
+        meter.set(Phase.WORKING, null);
+        meter.nudge(RecordingIndicator.busyCaption(true), 45);
+        assertThat(meter.getPreferredSize().width).as("there is room: not much wider than the widest so far")
+                .isLessThan(handsFree * 3 / 2);
+        meter.idle();
+    }
+
     // ---------- a dictation that came to nothing ----------
 
     @Test

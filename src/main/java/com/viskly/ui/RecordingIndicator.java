@@ -28,6 +28,8 @@ import org.springframework.stereotype.Component;
 
 import com.viskly.audio.AudioLevel;
 import com.viskly.audio.Recorder;
+import com.viskly.health.HealthChanged;
+import com.viskly.health.HealthSnapshot;
 import com.viskly.hotkey.ModifierKey;
 import com.viskly.ui.theme.Draw;
 import com.viskly.ui.theme.Ink;
@@ -101,6 +103,12 @@ public class RecordingIndicator implements SmartLifecycle {
     private volatile boolean running;
     private JWindow window;
     private Meter meter;
+    /**
+     * Whether Escape would be heard. It is caught by an event tap that needs
+     * Accessibility, and a caption promising a key that does nothing is worse than none.
+     * False until Health has looked.
+     */
+    private volatile boolean escapeWorks;
 
     public RecordingIndicator(Settings settings, AudioLevel microphone) {
         this.settings = settings;
@@ -214,7 +222,7 @@ public class RecordingIndicator implements SmartLifecycle {
             // the pill is already gone, and bringing it back to say "wait" would outlast
             // the wait.
             if (window != null && window.isVisible()) {
-                meter.nudge("Still transcribing", BUSY_FRAMES);
+                meter.nudge(busyCaption(escapeWorks), BUSY_FRAMES);
                 fit();
             }
         });
@@ -291,6 +299,20 @@ public class RecordingIndicator implements SmartLifecycle {
             case NOTHING_LEFT -> "Nothing to paste";
             case ERROR -> "Could not transcribe, see the log";
         };
+    }
+
+    @EventListener
+    public void onHealth(HealthChanged event) {
+        escapeWorks = !event.health().has(HealthSnapshot.Kind.NO_ACCESSIBILITY);
+    }
+
+    /**
+     * The one place the pill mentions Escape. Someone who has just pressed the shortcut
+     * and been refused is waiting on a transcription they may no longer want, and this
+     * caption is already on screen for them; the wave by itself stays wordless.
+     */
+    static String busyCaption(boolean escapeWorks) {
+        return escapeWorks ? "Still transcribing, Esc cancels" : "Still transcribing";
     }
 
     /** The symbol printed on the key, without the side: the user has just pressed it twice. */

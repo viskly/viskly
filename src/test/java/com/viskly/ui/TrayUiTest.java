@@ -5,9 +5,16 @@ package com.viskly.ui;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.util.List;
+
 import org.junit.jupiter.api.Test;
 
 import com.viskly.audio.Recorder;
+import com.viskly.health.HealthSnapshot;
+import com.viskly.health.HealthSnapshot.Fix;
+import com.viskly.health.HealthSnapshot.Kind;
+import com.viskly.health.HealthSnapshot.Level;
+import com.viskly.health.HealthSnapshot.Problem;
 import com.viskly.session.SessionEvents.TextNotPasted.Cause;
 
 /** The wording of the notices. The menu bar item itself needs a menu bar. */
@@ -78,6 +85,58 @@ class TrayUiTest {
                 .isEqualTo("Already a sentence. Opening settings to choose another.");
         assertThat(TrayUi.modelFailedNotice(" ")[1]).isEqualTo("Opening settings to choose another.");
         assertThat(TrayUi.modelFailedNotice(null)[1]).isEqualTo("Opening settings to choose another.");
+    }
+
+    // ---------- health ----------
+
+    private static final Problem NO_MODEL = new Problem(Kind.MODEL_MISSING, Level.BROKEN,
+            "No speech model. Download one in Models", Fix.MODELS);
+    private static final Problem NO_PASTE = new Problem(Kind.NO_ACCESSIBILITY, Level.DEGRADED,
+            "Cannot paste without Accessibility", Fix.PERMISSIONS);
+    private static final Problem OTHER_MICROPHONE = new Problem(Kind.MICROPHONE_FALLBACK,
+            Level.DEGRADED, "Chosen microphone not found, using the default", Fix.GENERAL);
+    private static final Problem LOADING = new Problem(Kind.MODEL_LOADING, Level.DEGRADED,
+            "Loading the speech model", Fix.NONE);
+
+    @Test
+    void theIconIsGreyOnlyWhenNothingIsMissing() {
+        HealthSnapshot fine = new HealthSnapshot(Level.OK, List.of(), "Parakeet TDT v3 \u00b7 auto");
+        HealthSnapshot degraded = new HealthSnapshot(Level.DEGRADED, List.of(NO_PASTE), "");
+        HealthSnapshot broken = new HealthSnapshot(Level.BROKEN, List.of(NO_MODEL, NO_PASTE), "");
+
+        assertThat(TrayUi.idleColor(HealthSnapshot.UNKNOWN)).isEqualTo(TrayUi.IDLE);
+        assertThat(TrayUi.idleColor(fine)).isEqualTo(TrayUi.IDLE);
+        assertThat(TrayUi.idleColor(degraded)).isEqualTo(TrayUi.AMBER);
+        assertThat(TrayUi.idleColor(broken)).isEqualTo(TrayUi.AMBER);
+        assertThat(TrayUi.AMBER).as("recording keeps a colour of its own").isNotEqualTo(TrayUi.ACTIVE);
+    }
+
+    @Test
+    void theTooltipNamesTheFirstProblem() {
+        assertThat(TrayUi.idleTooltip(HealthSnapshot.UNKNOWN)).isEqualTo("Viskly");
+        assertThat(TrayUi.idleTooltip(new HealthSnapshot(Level.OK, List.of(), "Parakeet TDT v3 \u00b7 auto")))
+                .isEqualTo("Viskly");
+        assertThat(TrayUi.idleTooltip(new HealthSnapshot(Level.BROKEN, List.of(NO_MODEL, NO_PASTE), "")))
+                .isEqualTo("Viskly: No speech model. Download one in Models");
+    }
+
+    @Test
+    void theMenuListsEveryProblemAndEachOpensTheSectionThatFixesIt() {
+        List<TrayUi.Line> lines = TrayUi.lines(new HealthSnapshot(Level.BROKEN,
+                List.of(NO_MODEL, NO_PASTE, OTHER_MICROPHONE, LOADING), "ignored while something is wrong"));
+
+        assertThat(lines).containsExactly(
+                new TrayUi.Line("No speech model. Download one in Models", SettingsWindow.MODEL),
+                new TrayUi.Line("Cannot paste without Accessibility", SettingsWindow.PERMISSIONS),
+                new TrayUi.Line("Chosen microphone not found, using the default", SettingsWindow.GENERAL),
+                new TrayUi.Line("Loading the speech model", -1));
+    }
+
+    @Test
+    void aHealthyMenuSaysOnlyWhatIsInUseAndThatLineOpensNothing() {
+        assertThat(TrayUi.lines(new HealthSnapshot(Level.OK, List.of(), "Parakeet TDT v3 \u00b7 auto")))
+                .containsExactly(new TrayUi.Line("Parakeet TDT v3 \u00b7 auto", -1));
+        assertThat(TrayUi.lines(HealthSnapshot.UNKNOWN)).as("before the first check, nothing").isEmpty();
     }
 
     @Test

@@ -30,6 +30,7 @@ import javax.swing.JScrollPane;
 import javax.swing.JTextField;
 import javax.swing.SwingUtilities;
 
+import com.viskly.session.SessionEvents.DictationDiscarded.Reason;
 import com.viskly.config.VisklyProperties;
 import com.viskly.history.HistoryStore;
 import com.viskly.settings.Settings;
@@ -52,7 +53,8 @@ import com.viskly.ui.theme.Scroll;
  *
  * <p>Run it from the IDE, or after {@code mvn test-compile} with the test classpath:
  * {@code java -Dapple.awt.UIElement=true -cp ... com.viskly.ui.UiShots <output directory>}.
- * The menu bar item cannot be drawn this way: its menu belongs to AppKit.
+ * The menu bar item's glyph is drawn here, in each of its colours; its menu cannot be,
+ * because the menu belongs to AppKit.
  */
 public final class UiShots {
 
@@ -80,6 +82,8 @@ public final class UiShots {
 
         history(history, out);
         pill(out);
+        discards(out);
+        tray(out);
 
         history.destroy();
         System.out.println("Written to " + out.toAbsolutePath());
@@ -254,14 +258,69 @@ public final class UiShots {
                 tick(meter, 12);
                 pillShot(meter, out, "pill-transcribing");
 
-                meter.nudge("Still transcribing", 45);
+                meter.nudge(RecordingIndicator.busyCaption(false), 45);
                 tick(meter, 4);
                 pillShot(meter, out, "pill-busy");
+
+                meter.nudge(RecordingIndicator.busyCaption(true), 45);
+                tick(meter, 4);
+                pillShot(meter, out, "pill-busy-escape");
                 meter.idle();
             } catch (Exception e) {
                 throw new IllegalStateException(e);
             }
         });
+    }
+
+    /** What the pill says for a moment when a dictation came to nothing, one file per reason. */
+    private static void discards(Path out) throws Exception {
+        SwingUtilities.invokeAndWait(() -> {
+            try {
+                Meter meter = new Meter(() -> 0.6f, () -> { }, false);
+                for (Reason reason : Reason.values()) {
+                    String caption = RecordingIndicator.discardCaption(reason);
+                    if (caption == null) {
+                        continue; // Escape: the pill hides at once, there is nothing to draw
+                    }
+                    meter.set(Phase.RECORDING, null);
+                    tick(meter, 18);
+                    meter.dismiss(caption, 45);
+                    tick(meter, 4);
+                    pillShot(meter, out, "pill-discard-" + reason.name().toLowerCase().replace('_', '-'));
+                }
+                meter.idle();
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        });
+    }
+
+    // ---------- menu bar glyph ----------
+
+    /**
+     * The glyph in its three colours, on a light and on a dark menu bar, at the Retina
+     * scale and enlarged so the bars can be judged. Only the image: the icon itself and
+     * its menu need a menu bar.
+     */
+    private static void tray(Path out) throws Exception {
+        Color[] colours = {TrayUi.IDLE, TrayUi.AMBER, TrayUi.ACTIVE};
+        Color[] bars = {new Color(0xE9E9EB), new Color(0x1F1F21)};
+        int zoom = 4;
+        int cell = 22 * 2 * zoom;
+        BufferedImage image = new BufferedImage(colours.length * cell, bars.length * cell,
+                BufferedImage.TYPE_INT_RGB);
+        Graphics2D g = image.createGraphics();
+        g.setRenderingHint(java.awt.RenderingHints.KEY_INTERPOLATION,
+                java.awt.RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        for (int row = 0; row < bars.length; row++) {
+            g.setColor(bars[row]);
+            g.fillRect(0, row * cell, image.getWidth(), cell);
+            for (int column = 0; column < colours.length; column++) {
+                g.drawImage(TrayUi.glyph(colours[column], 2), column * cell, row * cell, cell, cell, null);
+            }
+        }
+        g.dispose();
+        ImageIO.write(image, "png", new File(out.toFile(), "tray-glyphs-idle-amber-recording.png"));
     }
 
     private static void tick(Meter meter, int frames) {

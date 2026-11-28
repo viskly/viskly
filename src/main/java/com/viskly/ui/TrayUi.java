@@ -13,11 +13,15 @@ import java.awt.PopupMenu;
 import java.awt.RenderingHints;
 import java.awt.SystemTray;
 import java.awt.TrayIcon;
+import java.awt.event.MouseAdapter;
+import java.awt.event.MouseEvent;
 import java.awt.desktop.AppReopenedListener;
 import java.awt.geom.RoundRectangle2D;
 import java.awt.image.BaseMultiResolutionImage;
 import java.awt.image.BufferedImage;
 import java.awt.image.MultiResolutionImage;
+import java.util.ArrayList;
+import java.util.List;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -28,6 +32,9 @@ import org.springframework.stereotype.Component;
 
 import com.viskly.audio.Recorder;
 import com.viskly.config.VisklyProperties;
+import com.viskly.health.Health;
+import com.viskly.health.HealthChanged;
+import com.viskly.health.HealthSnapshot;
 import com.viskly.hotkey.ModifierKey;
 import com.viskly.settings.Settings;
 import com.viskly.session.LastDictation;
@@ -43,16 +50,26 @@ import com.viskly.session.SessionEvents;
  * dark menu bar. A template image, which macOS tints itself ({@code
  * apple.awt.enableTemplateImages}), would read better, but a template has no colour of its
  * own and the red that says "recording" would be gone.
+ *
+ * <p>It is also where the application says that it cannot work. The icon is the one thing
+ * of Viskly's that is always on screen, so when {@link Health} finds something missing the
+ * bars turn amber, the tooltip names the first problem, and the menu lists them all at the
+ * top, each one opening the section of the settings that puts it right. Grey means every
+ * part is in place; the menu then says, quietly, which model and language are in use.
  */
 @Component
 public class TrayUi implements SmartLifecycle {
 
     private static final Logger log = LoggerFactory.getLogger(TrayUi.class);
 
-    private static final Color IDLE = new Color(128, 132, 130);
-    private static final Color ACTIVE = new Color(229, 72, 77);
-    /** The indicator's amber: a press that was heard and refused. */
-    private static final Color REFUSED = new Color(217, 155, 74);
+    static final Color IDLE = new Color(128, 132, 130);
+    static final Color ACTIVE = new Color(229, 72, 77);
+    /**
+     * The indicator's amber. For an instant: a press that was heard and refused. Steadily:
+     * something dictation needs is missing. The two do not meet, because a press is only
+     * refused while the icon is red.
+     */
+    static final Color AMBER = new Color(217, 155, 74);
 
     /** Long enough to catch the eye, short enough not to look like a new state. */
     private static final int BLINK_MILLIS = 700;
@@ -71,10 +88,20 @@ public class TrayUi implements SmartLifecycle {
     private final VisklyProperties props;
     private final SettingsWindow window;
     private final LastDictation last;
+    private final Health health;
 
     private volatile boolean running;
     private TrayIcon icon;
+    private PopupMenu menu;
     private MenuItem hint;
+    /** What the menu currently says about health, above the hint. Event thread only. */
+    private final List<MenuItem> healthItems = new ArrayList<>();
+    /** Orders "a dictation began" against "the health changed": both repaint the icon. */
+    private final Object look = new Object();
+    /** A dictation is in progress and owns the icon. Under {@link #look}. */
+    private boolean busy;
+    /** Under {@link #look}. */
+    private HealthSnapshot condition = HealthSnapshot.UNKNOWN;
     /** The colour the icon is meant to have; a blink returns to it. */
     private volatile Color state = IDLE;
     /** One timer, reused: a blink that is interrupted restarts it instead of adding another. */
@@ -82,7 +109,9 @@ public class TrayUi implements SmartLifecycle {
     private long microphoneNoticeAt = System.nanoTime() - SAME_NOTICE_NANOS;
 
     public TrayUi(ConfigurableApplicationContext context, Settings settings,
-                  VisklyProperties props, SettingsWindow window, LastDictation last) {
+                  VisklyProperties props, SettingsWindow window, LastDictation last,
+                  Health health) {
+        this.health = health;
         this.context = context;
         this.settings = settings;
         this.props = props;
@@ -100,7 +129,7 @@ public class TrayUi implements SmartLifecycle {
             return;
         }
         try {
-            PopupMenu menu = new PopupMenu();
+            menu = new PopupMenu();
 
             hint = new MenuItem(hint(settings.hotkey()));
             hint.setEnabled(false);
@@ -138,6 +167,16 @@ public class TrayUi implements SmartLifecycle {
 
             icon = new TrayIcon(glyph(IDLE), "Viskly", menu);
             icon.setImageAutoSize(true);
+            // The nearest thing AWT has to "the menu is about to open", and it is not
+            // that: the press arrives together with the menu. It still means the user is
+            // looking, so it asks for a check, and Health's own slow timer covers the
+            // rest. Asking only releases a permit; nothing is read on this thread.
+            icon.addMouseListener(new MouseAdapter() {
+                @Override
+                public void mousePressed(MouseEvent e) {
+                    health.refreshSoon();
+                }
+            });
             SystemTray.getSystemTray().add(icon);
             blink = new javax.swing.Timer(BLINK_MILLIS, e -> show(state));
             blink.setRepeats(false);
@@ -149,7 +188,7 @@ public class TrayUi implements SmartLifecycle {
 
     @EventListener
     public void onRecordingStarted(SessionEvents.RecordingStarted event) {
-        paint(ACTIVE, "Viskly: recording");
+        busy(ACTIVE, "Viskly: recording");
     }
 
     /**
@@ -159,14 +198,14 @@ public class TrayUi implements SmartLifecycle {
     @EventListener
     public void onLatched(SessionEvents.RecordingLatched event) {
         String key = ModifierKey.valueOf(settings.hotkey()).shortLabel();
-        paint(ACTIVE, "Viskly: recording hands-free, press " + key + " to finish");
+        busy(ACTIVE, "Viskly: recording hands-free, press " + key + " to finish");
         label("Recording hands-free. Press " + key + " to finish");
     }
 
     @EventListener
     public void onRecordingStopped(SessionEvents.RecordingStopped event) {
         label(hint(settings.hotkey()));
-        paint(ACTIVE, "Viskly: transcribing");
+        busy(ACTIVE, "Viskly: transcribing");
     }
 
     @EventListener
@@ -181,7 +220,106 @@ public class TrayUi implements SmartLifecycle {
 
     private void idle() {
         label(hint(settings.hotkey()));
-        paint(IDLE, "Viskly");
+        synchronized (look) {
+            busy = false;
+            paint(idleColor(condition), idleTooltip(condition));
+        }
+    }
+
+    /** A dictation has the icon: recording wins over anything health has to say. */
+    private void busy(Color color, String tooltip) {
+        synchronized (look) {
+            busy = true;
+            paint(color, tooltip);
+        }
+    }
+
+    /**
+     * On Health's own thread. The icon changes at once unless a dictation has it, in which
+     * case {@link #idle()} picks the new condition up when that ends; the menu changes
+     * either way.
+     */
+    @EventListener
+    public void onHealth(HealthChanged event) {
+        HealthSnapshot now = event.health();
+        synchronized (look) {
+            condition = now;
+            if (!busy) {
+                paint(idleColor(now), idleTooltip(now));
+            }
+        }
+        EventQueue.invokeLater(() -> list(now));
+    }
+
+    /** Grey when every part is in place, amber when one is not, however badly. */
+    static Color idleColor(HealthSnapshot health) {
+        return health.level() == HealthSnapshot.Level.OK ? IDLE : AMBER;
+    }
+
+    /** Room for one problem: the first, which is the worst. */
+    static String idleTooltip(HealthSnapshot health) {
+        return health.first().map(problem -> "Viskly: " + problem.message()).orElse("Viskly");
+    }
+
+    /**
+     * One line of the menu's health part.
+     *
+     * @param section what choosing it opens, as {@link SettingsWindow#show(int)} takes it;
+     *                negative for a line that only informs and is greyed out
+     */
+    record Line(String label, int section) {
+    }
+
+    /**
+     * What the top of the menu says: every problem, or with none the model and language
+     * in use, or nothing at all before the first check.
+     */
+    static List<Line> lines(HealthSnapshot health) {
+        if (!health.problems().isEmpty()) {
+            return health.problems().stream()
+                    .map(problem -> new Line(problem.message(), section(problem.fix())))
+                    .toList();
+        }
+        return health.status().isBlank() ? List.of() : List.of(new Line(health.status(), -1));
+    }
+
+    private static int section(HealthSnapshot.Fix fix) {
+        return switch (fix) {
+            case MODELS -> SettingsWindow.MODEL;
+            case GENERAL -> SettingsWindow.GENERAL;
+            case PERMISSIONS -> SettingsWindow.PERMISSIONS;
+            case NONE -> -1;
+        };
+    }
+
+    /** On the event thread: replaces the health part of the menu, which sits at the top. */
+    private void list(HealthSnapshot health) {
+        if (menu == null) {
+            return;
+        }
+        try {
+            healthItems.forEach(menu::remove);
+            healthItems.clear();
+            List<Line> lines = lines(health);
+            for (Line line : lines) {
+                MenuItem item = new MenuItem(line.label());
+                if (line.section() < 0) {
+                    item.setEnabled(false);
+                } else {
+                    item.addActionListener(e -> window.show(line.section()));
+                }
+                menu.insert(item, healthItems.size());
+                healthItems.add(item);
+            }
+            if (!health.problems().isEmpty()) {
+                // Problems are things to act on and the hint below them is not. The quiet
+                // status line needs no such divide: it is one more line of the same kind.
+                menu.insertSeparator(healthItems.size());
+                healthItems.add(menu.getItem(healthItems.size()));
+            }
+        } catch (RuntimeException e) {
+            log.warn("Could not update the menu", e);
+        }
     }
 
     /**
@@ -192,7 +330,11 @@ public class TrayUi implements SmartLifecycle {
     @EventListener
     public void onCutShort(SessionEvents.RecordingCutShort event) {
         label(hint(settings.hotkey()));
-        paint(IDLE, "Viskly: recording stopped");
+        // Not idle(): with the key still down the dictation is not over, and whatever
+        // health has to say waits until it is.
+        synchronized (look) {
+            paint(IDLE, "Viskly: recording stopped");
+        }
         String[] notice = cutShortNotice(event.reason(), event.keyHeld(), props.audio().maxSeconds());
         notify(notice[0], notice[1]);
     }
@@ -208,7 +350,7 @@ public class TrayUi implements SmartLifecycle {
             if (icon == null || blink == null) {
                 return;
             }
-            show(REFUSED);
+            show(AMBER);
             blink.restart();
         });
     }
@@ -417,7 +559,7 @@ public class TrayUi implements SmartLifecycle {
         return new BaseMultiResolutionImage(glyph(color, 1), glyph(color, 2));
     }
 
-    private static BufferedImage glyph(Color color, int scale) {
+    static BufferedImage glyph(Color color, int scale) {
         BufferedImage image = new BufferedImage(SIZE * scale, SIZE * scale, BufferedImage.TYPE_INT_ARGB);
         Graphics2D g = image.createGraphics();
         g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
