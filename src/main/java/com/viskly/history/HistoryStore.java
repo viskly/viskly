@@ -64,6 +64,9 @@ public class HistoryStore implements DisposableBean {
 
     private static final String COLUMNS = "id, at, text, audio_millis, asr_millis";
 
+    /** Rows read under the lock at a time by {@link #forEach}: a few hundred kilobytes of text. */
+    private static final int EXPORT_PAGE = 500;
+
     /** Told about every row of {@link #forEach}; may fail, since it usually writes a file. */
     @FunctionalInterface
     public interface RowSink {
@@ -256,25 +259,61 @@ public class HistoryStore implements DisposableBean {
     }
 
     /**
-     * Every dictation, oldest first, one at a time: an export of years of dictation should
-     * not have to fit in memory first. The store is locked for the duration, so a dictation
-     * finishing meanwhile is recorded when the export is done.
+     * Every dictation, oldest first, a page at a time: an export of years of dictation
+     * should not have to fit in memory first.
+     *
+     * <p>The store is locked only while a page is read, never while the sink has a row. It
+     * used to be locked from the first row to the last, file writes included, and a
+     * dictation that finished during an export to a slow disk waited for it on the
+     * transcription thread, with the list in the window waiting behind that. Each page
+     * starts after the last row of the one before, so rows are neither repeated nor
+     * skipped whatever is inserted or deleted in between; a dictation recorded during the
+     * export is in it if its turn had not passed yet.
      *
      * @throws IOException from the sink, or when the history cannot be read
      */
-    public synchronized void forEach(RowSink sink) throws IOException {
+    public void forEach(RowSink sink) throws IOException {
+        forEach(sink, EXPORT_PAGE);
+    }
+
+    void forEach(RowSink sink, int pageSize) throws IOException {
+        long at = Long.MIN_VALUE;
+        long id = Long.MIN_VALUE;
+        while (true) {
+            List<Dictation> page = pageAfter(at, id, pageSize);
+            for (Dictation dictation : page) {
+                sink.accept(dictation);
+            }
+            if (page.size() < pageSize) {
+                return;
+            }
+            at = page.getLast().at().toEpochMilli();
+            id = page.getLast().id();
+        }
+    }
+
+    /** The rows that follow (at, id) in the order of an export. */
+    private synchronized List<Dictation> pageAfter(long at, long id, int limit) throws IOException {
         if (connection == null) {
             throw new IOException("The history database is not open");
         }
-        try (Statement s = connection.createStatement();
-                ResultSet rs = s.executeQuery(
-                        "SELECT " + COLUMNS + " FROM dictation ORDER BY at ASC, id ASC")) {
-            while (rs.next()) {
-                sink.accept(row(rs));
+        List<Dictation> page = new ArrayList<>(limit);
+        try (PreparedStatement s = connection.prepareStatement(
+                "SELECT " + COLUMNS + " FROM dictation WHERE at > ? OR (at = ? AND id > ?)"
+                        + " ORDER BY at ASC, id ASC LIMIT ?")) {
+            s.setLong(1, at);
+            s.setLong(2, at);
+            s.setLong(3, id);
+            s.setInt(4, limit);
+            try (ResultSet rs = s.executeQuery()) {
+                while (rs.next()) {
+                    page.add(row(rs));
+                }
             }
         } catch (SQLException e) {
             throw new IOException("Could not read the history", e);
         }
+        return page;
     }
 
     private static Dictation row(ResultSet rs) throws SQLException {

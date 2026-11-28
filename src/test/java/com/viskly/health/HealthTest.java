@@ -337,7 +337,17 @@ class HealthTest {
         int reads = readers.size();
         health.refreshSoon();
         health.onReady();
-        Thread.sleep(100);
+        // "Nothing happened" after a pause proves little: nothing might have had the time.
+        // A second watcher, started after those calls and seen to have read, is the
+        // measure: one started by them would have read by now as well.
+        List<Thread> control = new CopyOnWriteArrayList<>();
+        Health other = new Health(() -> {
+            control.add(Thread.currentThread());
+            return FINE;
+        }, event -> { });
+        other.onReady();
+        await(() -> !control.isEmpty());
+        other.destroy();
         assertThat(readers).as("and asking afterwards starts nothing").hasSize(reads);
     }
 

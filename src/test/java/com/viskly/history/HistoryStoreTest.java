@@ -179,6 +179,81 @@ class HistoryStoreTest {
     }
 
     @Test
+    void forEachReadsInPagesWithoutRepeatingOrSkippingARow() throws IOException {
+        HistoryStore history = new HistoryStore(settings, db, clock);
+        // Several rows in the same millisecond, as a fixed clock gives: the order within
+        // it is the order of the ids, and a page may end in the middle of it.
+        for (int i = 0; i < 11; i++) {
+            say(history, "note " + i);
+            if (i % 4 == 3) {
+                clock.advance(Duration.ofMinutes(1));
+            }
+        }
+        List<String> expected = new ArrayList<>();
+        for (int i = 0; i < 11; i++) {
+            expected.add("note " + i);
+        }
+
+        for (int pageSize : new int[] {1, 3, 4, 11, 12}) {
+            List<String> seen = new ArrayList<>();
+            history.forEach(dictation -> seen.add(dictation.text()), pageSize);
+            assertThat(seen).as("pages of %d", pageSize).isEqualTo(expected);
+        }
+    }
+
+    @Test
+    void aRowDeletedDuringAnExportDoesNotThrowTheRestOff() throws IOException {
+        HistoryStore history = new HistoryStore(settings, db, clock);
+        for (int i = 0; i < 6; i++) {
+            say(history, "note " + i);
+            clock.advance(Duration.ofMinutes(1));
+        }
+        List<Dictation> rows = history.recent(10).reversed();
+        List<String> seen = new ArrayList<>();
+
+        history.forEach(dictation -> {
+            seen.add(dictation.text());
+            if (seen.size() == 2) {
+                history.delete(rows.get(1).id()); // the last row of the page just read
+                history.delete(rows.get(4).id()); // and one still to come
+            }
+        }, 2);
+
+        assertThat(seen).containsExactly("note 0", "note 1", "note 2", "note 3", "note 5");
+    }
+
+    @Test
+    void anExportDoesNotHoldTheStoreWhileItsRowsAreBeingWritten() throws Exception {
+        HistoryStore history = new HistoryStore(settings, db, clock);
+        for (int i = 0; i < 4; i++) {
+            say(history, "note " + i);
+            clock.advance(Duration.ofMinutes(1));
+        }
+        List<String> seen = new ArrayList<>();
+        List<Boolean> locked = new ArrayList<>();
+
+        history.forEach(dictation -> {
+            seen.add(dictation.text());
+            // Where the export writes its file. A dictation that finishes now is recorded
+            // by another thread, which must not have to wait for the disk.
+            locked.add(Thread.holdsLock(history));
+            if (seen.size() == 1) {
+                Thread other = Thread.ofPlatform().start(() -> say(history, "said during the export"));
+                try {
+                    other.join(5_000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                assertThat(other.isAlive()).as("the insert went through while the export was writing").isFalse();
+            }
+        });
+
+        assertThat(locked).containsOnly(false);
+        assertThat(seen).startsWith("note 0", "note 1", "note 2", "note 3").doesNotHaveDuplicates();
+        assertThat(history.count()).isEqualTo(5);
+    }
+
+    @Test
     void withoutARetentionNothingIsEverRemoved() {
         HistoryStore history = new HistoryStore(settings, db, clock);
         say(history, "ancient");
