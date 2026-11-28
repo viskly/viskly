@@ -3,7 +3,11 @@
 
 package com.viskly.ui;
 
+import java.awt.Toolkit;
+import java.awt.datatransfer.StringSelection;
+import java.nio.file.Path;
 import java.util.List;
+import java.util.function.Supplier;
 
 import javax.swing.Box;
 import javax.swing.JComponent;
@@ -50,12 +54,16 @@ final class GeneralPane {
 
     private static final Logger log = LoggerFactory.getLogger(GeneralPane.class);
 
+    /** Where application.yml sends the log. */
+    private static final Path LOG = Path.of(System.getProperty("user.home"), ".viskly", "viskly.log");
+
     private static final String SAVE_NOTE = "The shortcut applies at once, the rest from the next dictation.";
 
     private final Settings settings;
     private final MicrophoneCapture microphone;
     private final UpdateCheck updates;
     private final Runnable afterSave;
+    private final Supplier<String> diagnostics;
 
     private final Pane pane = new Pane("Preferences", "General", Ink.AMBER);
 
@@ -78,15 +86,18 @@ final class GeneralPane {
     private List<String> present;
 
     /**
-     * @param afterSave run on the event thread once the settings are written, for the parts
-     *                  of the window that show them
+     * @param afterSave   run on the event thread once the settings are written, for the
+     *                    parts of the window that show them
+     * @param diagnostics the text for Copy diagnostics; called off the event thread, since
+     *                    it asks macOS about the microphone and the paste
      */
     GeneralPane(Settings settings, MicrophoneCapture microphone, UpdateCheck updates,
-                Runnable afterSave) {
+                Runnable afterSave, Supplier<String> diagnostics) {
         this.settings = settings;
         this.microphone = microphone;
         this.updates = updates;
         this.afterSave = afterSave;
+        this.diagnostics = diagnostics;
         saved.setRepeats(false);
 
         Column column = new Column();
@@ -180,11 +191,51 @@ final class GeneralPane {
         marginField = new Field(String.valueOf(settings.indicatorBottomMargin()), 120);
         FlatButton check = new FlatButton("Check now", FlatButton.Kind.GHOST, null);
         check.addActionListener(e -> checkForUpdates(check));
+        FlatButton copy = new FlatButton("Copy diagnostics", FlatButton.Kind.GHOST, null);
+        copy.addActionListener(e -> copyDiagnostics(copy));
         return new Group("Application")
                 .row(new Row("Indicator height",
                         "Pixels between the pill and the top edge of the Dock.", marginField))
                 .row(new Row("Updates",
-                        "Asks GitHub for the latest release. Only when you press this.", check));
+                        "Asks GitHub for the latest release. Only when you press this.", check))
+                .row(new Row("Log", "What Viskly did, and what went wrong.",
+                        new FlatButton("Show the log", FlatButton.Kind.GHOST, e -> Parts.reveal(LOG))))
+                .row(new Row("Diagnostics", "Versions and state for a bug report.", copy))
+                .note("Copy diagnostics puts on the clipboard the versions of Viskly, macOS and "
+                        + "Java, the model in use, the language, the shortcut, and whether the "
+                        + "microphone and the paste work. Nothing you dictated, nothing from the "
+                        + "dictionary or the snippets, and no device names; your home folder "
+                        + "appears only as a tilde.");
+    }
+
+    /**
+     * Gathered on a thread of its own: it asks macOS about the microphone and Accessibility,
+     * a few milliseconds each on a good day.
+     */
+    private void copyDiagnostics(FlatButton button) {
+        button.setEnabled(false);
+        Thread.ofVirtual().name("viskly-diagnostics").start(() -> {
+            String text;
+            try {
+                text = diagnostics.get();
+            } catch (RuntimeException e) {
+                log.warn("Could not gather the diagnostics", e);
+                text = null;
+            }
+            String gathered = text;
+            SwingUtilities.invokeLater(() -> {
+                if (gathered != null) {
+                    Toolkit.getDefaultToolkit().getSystemClipboard()
+                            .setContents(new StringSelection(gathered), null);
+                }
+                // On the button itself, where the eye already is; it goes back by itself.
+                button.setText(gathered != null ? "Copied" : "Could not copy");
+                button.setEnabled(true);
+                Timer back = new Timer(1800, e -> button.setText("Copy diagnostics"));
+                back.setRepeats(false);
+                back.start();
+            });
+        });
     }
 
     // ---------- microphone ----------
@@ -247,19 +298,30 @@ final class GeneralPane {
             case UpdateCheck.Result.Failed failed -> Ask.tell(owner, "Could not check",
                     failed.reason());
             case UpdateCheck.Result.Available available -> {
-                // Said before the download: people expect to start over, and the release
-                // is signed by the same team, so macOS keeps the consents and the model,
-                // settings and history live outside the app.
+                // Said before the download, because people expect to start over. The model,
+                // settings and history live outside the app, so they stay whatever happens.
+                // The consents stay only between two builds signed by the same Developer
+                // ID, which is every release; macOS knows a build somebody made themselves
+                // by the hash of its ad-hoc signature, and replacing that one with anything
+                // loses Accessibility. Both are said, since the window cannot tell which
+                // it is running as. Quitting comes first because Finder will not replace an
+                // application that is running.
                 boolean open = Ask.confirm(owner, "Version " + available.latest() + " is out",
-                        "You have " + available.installed() + ". The download page opens in "
-                                + "your browser. Drag the new Viskly over this one: the model, "
-                                + "your settings, the history and the permissions all stay.",
-                        "Open the download page", false);
+                        updateAdvice(available.installed()), "Open the download page", false);
                 if (open) {
                     Parts.open(available.page());
                 }
             }
         }
+    }
+
+    /** What to do with the download, and what survives it. Apart for the preview to show. */
+    static String updateAdvice(String installed) {
+        return "You have " + installed + ". The download page opens in your browser. Quit "
+                + "Viskly, then drag the new one over this one in Applications. The models, "
+                + "your settings and the history stay. So do the permissions when this copy "
+                + "came from the release page; a copy you built yourself has to be given "
+                + "Accessibility again.";
     }
 
     // ---------- save ----------

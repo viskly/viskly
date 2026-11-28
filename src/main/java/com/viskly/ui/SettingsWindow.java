@@ -220,7 +220,8 @@ public class SettingsWindow {
 
         deck = new JPanel(cards = new CardLayout());
         deck.setOpaque(false);
-        generalPane = new GeneralPane(settings, microphone, updates, this::refresh);
+        generalPane = new GeneralPane(settings, microphone, updates, this::refresh,
+                this::diagnostics);
         dictionaryPane = new DictionaryPane(dictionary);
         snippetsPane = new SnippetsPane(snippets);
 
@@ -432,6 +433,20 @@ public class SettingsWindow {
                 }
             });
         }
+    }
+
+    /** Off the event thread: it asks macOS about the microphone and about Accessibility. */
+    private String diagnostics() {
+        MicrophoneStatus status;
+        try {
+            status = microphone.status();
+        } catch (RuntimeException e) {
+            log.warn("Could not read the microphone status", e);
+            status = null;
+        }
+        return Diagnostics.text(Diagnostics.gather(engine, settings.language(), settings.hotkey(),
+                hotkey.isActive(), status, !settings.microphone().isEmpty(),
+                settings.injectEnabled(), injector.canPaste()));
     }
 
     private void refreshModels() {

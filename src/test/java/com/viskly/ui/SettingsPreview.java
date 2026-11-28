@@ -41,6 +41,7 @@ import com.viskly.session.SessionEvents;
 import com.viskly.settings.Settings;
 import com.viskly.text.Dictionary;
 import com.viskly.text.Snippets;
+import com.viskly.ui.theme.Ask;
 import com.viskly.ui.theme.Sidebar;
 import com.viskly.update.UpdateCheck;
 
@@ -194,6 +195,14 @@ public final class SettingsPreview {
         shot(shots, "02-general-top");
         onEdt(() -> scrollTo(1.0));
         shot(shots, "03-general-bottom");
+
+        // The answer to Check now when a release is out, without asking GitHub.
+        SwingUtilities.invokeLater(() -> Ask.confirm(frame(), "Version 0.4.0 is out",
+                GeneralPane.updateAdvice("0.3.0"), "Open the download page", false));
+        settle();
+        Window update = dialog();
+        paint(((JDialog) update).getContentPane(), shots, "03b-general-update-asks");
+        onEdt(() -> button(update, "Cancel").doClick());
         onEdt(() -> {
             scrollTo(0.0);
             languageSelect().setPopupVisible(true);
