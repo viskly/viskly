@@ -1,0 +1,216 @@
+// Copyright (C) 2026 Karol Krawczyk
+// SPDX-License-Identifier: GPL-3.0-only
+
+package com.viskly.asr;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+
+import com.k2fsa.sherpa.onnx.OfflineModelConfig;
+import com.k2fsa.sherpa.onnx.OfflineMoonshineModelConfig;
+import com.k2fsa.sherpa.onnx.OfflineRecognizer;
+import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig;
+import com.k2fsa.sherpa.onnx.OfflineStream;
+import com.k2fsa.sherpa.onnx.OfflineTransducerModelConfig;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import com.viskly.model.InstalledModel;
+
+/**
+ * sherpa-onnx over JNI: the models whisper.cpp cannot load, run by ONNX Runtime.
+ *
+ * <p>Like {@link WhisperCppEngine}, an instance is one loaded model. These models take no
+ * language and no hint: Parakeet works out the language from the audio, Moonshine knows
+ * only English. Both parts of the request are ignored.
+ *
+ * <p>On the processor, not Core ML. Measured with Parakeet on an M2 Max, the Core ML
+ * provider was slower and took 3.5 GB of resident memory where the plain one took 1.3 GB.
+ */
+public final class SherpaOnnxEngine implements TranscriptionEngine {
+
+    private static final Logger log = LoggerFactory.getLogger(SherpaOnnxEngine.class);
+
+    private static final int SAMPLE_RATE = 16_000;
+    /**
+     * Longer recordings are decoded in pieces of 15 to 20 seconds, cut at pauses: what the
+     * publishers of the Parakeet export prescribe. See {@link AudioChunker}.
+     */
+    static final int MAX_CHUNK_SECONDS = 20;
+    static final int CHUNK_SEARCH_SECONDS = 5;
+    /**
+     * What these models were measured with. More is not known to help, and the interface
+     * has to stay smooth while a transcription runs.
+     */
+    private static final int MAX_THREADS = 4;
+    /** Below this peak a recording is amplified first; see {@link #normalised}. */
+    static final float QUIET_PEAK = 0.1f;
+    static final float TARGET_PEAK = 0.5f;
+
+    private final String name;
+    private final Object lock = new Object();
+    // Volatile for the same reason as the context in WhisperCppEngine.
+    private volatile OfflineRecognizer recognizer;
+
+    private SherpaOnnxEngine(String name, OfflineRecognizer recognizer) {
+        this.name = name;
+        this.recognizer = recognizer;
+    }
+
+    /**
+     * @param model   its location is the folder holding the files of the family
+     * @param threads what the configuration asks for; capped, see {@link #MAX_THREADS}
+     * @throws ModelLoadException when a file is missing or refused, or the native library
+     *                            is not there, as on a platform no natives are shipped for
+     */
+    public static SherpaOnnxEngine load(InstalledModel model, int threads) throws ModelLoadException {
+        Path dir = model.location();
+        int used = Math.clamp(threads, 1, MAX_THREADS);
+        try {
+            // Before any sherpa-onnx class is touched, so an incomplete folder is reported
+            // as that even where the runtime itself is not available.
+            String tokens = file(dir, "tokens.txt");
+            OfflineModelConfig.Builder config = OfflineModelConfig.builder()
+                    .setTokens(tokens)
+                    .setNumThreads(used)
+                    .setProvider("cpu")
+                    .setDebug(false);
+            switch (model.family()) {
+                case NEMO_TRANSDUCER -> config
+                        .setTransducer(OfflineTransducerModelConfig.builder()
+                                .setEncoder(file(dir, "encoder.int8.onnx"))
+                                .setDecoder(file(dir, "decoder.int8.onnx"))
+                                .setJoiner(file(dir, "joiner.int8.onnx"))
+                                .build())
+                        .setModelType("nemo_transducer");
+                case MOONSHINE -> config
+                        .setMoonshine(OfflineMoonshineModelConfig.builder()
+                                .setEncoder(file(dir, "encoder_model.ort"))
+                                .setMergedDecoder(file(dir, "decoder_model_merged.ort"))
+                                .build());
+                default -> throw new ModelLoadException(model.name() + " is not a sherpa-onnx model.");
+            }
+            long started = System.currentTimeMillis();
+            OfflineRecognizer recognizer = new OfflineRecognizer(OfflineRecognizerConfig.builder()
+                    .setOfflineModelConfig(config.build())
+                    .setDecodingMethod("greedy_search")
+                    .build());
+            log.info("Model {} loaded in {} ms ({} threads)", model.name(),
+                    System.currentTimeMillis() - started, used);
+            return new SherpaOnnxEngine(model.name(), recognizer);
+        } catch (ModelLoadException e) {
+            throw e;
+        } catch (LinkageError e) {
+            // The classes are always there; the native library is not. An
+            // UnsatisfiedLinkError is an Error and would otherwise take the caller down,
+            // at startup that is the whole application.
+            throw new ModelLoadException("The sherpa-onnx runtime could not start: " + e, e);
+        } catch (Exception e) {
+            // sherpa-onnx turns ONNX Runtime's refusal of a file into a plain Exception
+            // whose message names the file, e.g. "Load model from ... failed:Protobuf
+            // parsing failed."
+            throw new ModelLoadException("sherpa-onnx could not load " + model.name() + ": " + e.getMessage(), e);
+        }
+    }
+
+    private static String file(Path dir, String name) throws ModelLoadException {
+        Path file = dir.resolve(name);
+        // Checked here because a missing file gets no better answer from the native side
+        // than "Invalid OfflineRecognizerConfig".
+        if (!Files.isRegularFile(file)) {
+            throw new ModelLoadException("The model is incomplete: " + name + " is missing from " + dir + ".");
+        }
+        return file.toString();
+    }
+
+    @Override
+    public boolean isReady() {
+        return recognizer != null;
+    }
+
+    @Override
+    public String transcribe(float[] samples, Request request) {
+        if (samples.length == 0) {
+            return "";
+        }
+        float[] audio = normalised(samples);
+        List<AudioChunker.Chunk> chunks =
+                AudioChunker.split(audio, SAMPLE_RATE, MAX_CHUNK_SECONDS, CHUNK_SEARCH_SECONDS);
+
+        synchronized (lock) {
+            OfflineRecognizer recognizer = this.recognizer;
+            if (recognizer == null) {
+                return ""; // closed while this call waited for the lock
+            }
+            try {
+                StringBuilder text = new StringBuilder();
+                for (AudioChunker.Chunk chunk : chunks) {
+                    float[] piece = chunks.size() == 1
+                            ? audio
+                            : java.util.Arrays.copyOfRange(audio, chunk.from(), chunk.to());
+                    String part = decode(recognizer, piece);
+                    if (!part.isEmpty()) {
+                        if (!text.isEmpty()) {
+                            text.append(' ');
+                        }
+                        text.append(part);
+                    }
+                }
+                return text.toString();
+            } catch (Exception | LinkageError e) {
+                // The native side reports its failures as Java exceptions, a checked one
+                // included. A dictation is lost; the application must not be.
+                log.error("{} failed on {} samples", name, samples.length, e);
+                return "";
+            }
+        }
+    }
+
+    private static String decode(OfflineRecognizer recognizer, float[] samples) {
+        OfflineStream stream = recognizer.createStream();
+        try {
+            stream.acceptWaveform(samples, SAMPLE_RATE);
+            recognizer.decode(stream);
+            return recognizer.getResult(stream).getText().strip();
+        } finally {
+            stream.release();
+        }
+    }
+
+    /**
+     * Amplifies a recording that is very quiet. The feature extraction in sherpa-onnx
+     * loses quiet input (k2-fsa/sherpa-onnx issue 4024), and the Parakeet export's own
+     * notes say to normalise gain before the model sees it. A recording at an ordinary
+     * level is passed on untouched, and never modified in place: the caller keeps its
+     * samples.
+     */
+    static float[] normalised(float[] samples) {
+        float peak = 0;
+        for (float sample : samples) {
+            peak = Math.max(peak, Math.abs(sample));
+        }
+        if (peak <= 0 || peak >= QUIET_PEAK) {
+            return samples;
+        }
+        float gain = TARGET_PEAK / peak;
+        float[] louder = new float[samples.length];
+        for (int i = 0; i < samples.length; i++) {
+            louder[i] = samples[i] * gain;
+        }
+        return louder;
+    }
+
+    /** Under the same lock as transcription, so it waits for a call in flight. */
+    @Override
+    public void close() {
+        synchronized (lock) {
+            OfflineRecognizer closing = recognizer;
+            recognizer = null;
+            if (closing != null) {
+                closing.release();
+            }
+        }
+    }
+}

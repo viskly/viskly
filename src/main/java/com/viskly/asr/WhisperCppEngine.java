@@ -3,9 +3,9 @@
 
 package com.viskly.asr;
 
-import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Locale;
 
 import io.github.givimad.whisperjni.WhisperContext;
 import io.github.givimad.whisperjni.WhisperFullParams;
@@ -14,41 +14,136 @@ import io.github.givimad.whisperjni.WhisperSamplingStrategy;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.DisposableBean;
-import org.springframework.beans.factory.InitializingBean;
-import org.springframework.stereotype.Component;
 
 import com.viskly.config.VisklyProperties;
-import com.viskly.settings.Settings;
 
 /**
- * whisper.cpp over JNI.
+ * whisper.cpp over JNI, holding one ggml model.
  *
- * <p>The model context is created once, at startup, and lives until the process ends.
- * Loading large-v3-turbo takes a few seconds — the user cannot be made to wait for it
- * after pressing the key.
+ * <p>An instance is a loaded model: {@link #load} either returns one that is ready or
+ * throws, and {@link #close} ends it. Which file that is, and when it is replaced by
+ * another, is {@link SpeechEngine}'s business. Loading large-v3-turbo takes a few seconds,
+ * so it happens at startup and on a switch, never after the key is pressed.
  *
  * <p>A whisper.cpp context is not thread-safe, hence the lock around transcription.
  * With push-to-talk there is never more than one in flight anyway.
  */
-@Component
-public class WhisperCppEngine implements TranscriptionEngine, InitializingBean, DisposableBean {
+public final class WhisperCppEngine implements TranscriptionEngine {
 
     private static final Logger log = LoggerFactory.getLogger(WhisperCppEngine.class);
 
+    /**
+     * The fewest encoder frames a short recording gets. Trimmed to the length of a
+     * one-second clip (about 150 frames) whisper.cpp starts inventing: of 16 one- and
+     * two-word phrases padded to 1.1 s, decoded three times each, 27 of 48 came back
+     * right, the rest as other words ("Dzięki" as "Jinche") or as the same word until the
+     * decoder gave up two seconds later. At 384 it was 45, at 512 it was 46, and from 640
+     * up all 48; 768 is also what fixed the corpus of the audit that found this.
+     */
+    static final int MIN_AUDIO_CONTEXT = 768;
+    /**
+     * Recordings shorter than this get the floor, and only those. From two seconds up the
+     * recording's own length plus the padding is enough: 12 sentences of 2 to 3 s and 18
+     * of 3 to 12 s came out the same at every floor from 128 to 768, while a floor of 768
+     * for all of them tripled the time the first took and added more than half to the
+     * second. Measurements are in docs/models.md.
+     */
+    static final int SHORT_SAMPLES = 2 * 16_000;
+
     private final VisklyProperties props;
-    private final Settings settings;
+    private final WhisperJNI whisper;
     private final Object lock = new Object();
 
-    // Volatile: set on the thread that loads the model (startup, or a virtual thread after
-    // the download) and read by isReady() on the hotkey thread. Without it that thread was
-    // not guaranteed to see a model loaded after startup.
-    private volatile WhisperJNI whisper;
+    /** Set only by the benchmark, to measure a floor at every length on a loaded model. */
+    private volatile int floorForEveryLength = -1;
+
+    // Volatile: cleared by close() on one thread and read by isReady() on the hotkey thread.
     private volatile WhisperContext context;
 
-    public WhisperCppEngine(VisklyProperties props, Settings settings) {
+    private WhisperCppEngine(VisklyProperties props, WhisperJNI whisper, WhisperContext context) {
         this.props = props;
-        this.settings = settings;
+        this.whisper = whisper;
+        this.context = context;
+    }
+
+    /**
+     * Loads a ggml file.
+     *
+     * <p>Synchronized on the class because whisper.cpp's log callback is one per process,
+     * and it is borrowed here to learn why a file was refused.
+     *
+     * @throws ModelLoadException when the file is not there, whisper.cpp will not take it,
+     *                            or the native library itself does not load
+     */
+    public static synchronized WhisperCppEngine load(Path model, VisklyProperties props)
+            throws ModelLoadException {
+        if (!Files.isRegularFile(model)) {
+            throw new ModelLoadException("There is no model file at " + model + ".");
+        }
+        boolean verbose = props.asr().verboseModelLog();
+        LastComplaint complaint = new LastComplaint();
+        try {
+            WhisperJNI.loadLibrary();
+            // whisper.cpp says why it refuses a file ("not all tensors loaded", "bad
+            // magic") only in its log, which is otherwise switched off because it floods
+            // the console. Listening for the length of init() is what turns "it did not
+            // load" into a reason.
+            WhisperJNI.setLibraryLogger(line -> {
+                complaint.hear(line);
+                if (verbose) {
+                    log.info("whisper.cpp: {}", line.strip());
+                }
+            });
+            WhisperJNI whisper = new WhisperJNI();
+
+            long started = System.currentTimeMillis();
+            // null, not an exception, is how whisper-jni reports a file whisper.cpp
+            // rejected. Unchecked, that used to log "loaded in N ms" for a model that
+            // was not there, and leave dictation off with nothing saying why.
+            WhisperContext context = whisper.init(model);
+            if (context == null) {
+                String detail = complaint.text();
+                throw new ModelLoadException("whisper.cpp could not load " + model.getFileName()
+                        + ": the file is incomplete, damaged or not a whisper.cpp model"
+                        + (detail.isEmpty() ? "." : " (" + detail + ")."));
+            }
+            log.info("Model {} loaded in {} ms ({} threads)", model.getFileName(),
+                    System.currentTimeMillis() - started, props.effectiveThreads());
+            return new WhisperCppEngine(props, whisper, context);
+        } catch (ModelLoadException e) {
+            throw e;
+        } catch (Exception | LinkageError e) {
+            // LinkageError: a native library that will not load throws UnsatisfiedLinkError,
+            // an Error, which used to escape here and abort the whole startup. Worded so
+            // the settings window does not blame the file for it.
+            throw new ModelLoadException("The whisper.cpp runtime could not start: " + e, e);
+        } finally {
+            if (!verbose) {
+                // Turn it on in configuration when you want to see which backend it
+                // chose: that is the only way to tell whether Metal is doing the work or
+                // we are on the CPU.
+                WhisperJNI.setLibraryLogger(null);
+            }
+        }
+    }
+
+    /** Remembers the last line of whisper.cpp's log that reads like a refusal. */
+    private static final class LastComplaint {
+        private String line = "";
+
+        synchronized void hear(String text) {
+            String lower = text.toLowerCase(Locale.ROOT);
+            if (lower.contains("error") || lower.contains("invalid") || lower.contains("failed")) {
+                line = text.strip();
+            }
+        }
+
+        synchronized String text() {
+            // "whisper_model_load: ERROR not all tensors..." reads better without the
+            // function name in front.
+            int colon = line.indexOf(": ");
+            return colon >= 0 ? line.substring(colon + 2) : line;
+        }
     }
 
     @Override
@@ -57,53 +152,8 @@ public class WhisperCppEngine implements TranscriptionEngine, InitializingBean, 
     }
 
     @Override
-    public void afterPropertiesSet() {
-        load();
-    }
-
-    /**
-     * Loads the model if it is on disk. Missing is not an error here: a fresh install has
-     * no model yet, and dying at startup would leave the user with an application that
-     * shows nothing at all and explains nothing. The settings window offers the download
-     * instead, and calls this again when it finishes.
-     */
-    public synchronized void load() {
-        if (context != null) {
-            return;
-        }
-        Path model = settings.modelPath();
-        if (!Files.exists(model)) {
-            log.warn("No model at {} — dictation stays disabled until it is downloaded", model);
-            return;
-        }
-        try {
-            loadModel(model);
-        } catch (Exception | LinkageError e) {
-            // LinkageError: a native library that will not load throws UnsatisfiedLinkError,
-            // an Error, which used to escape here and abort the whole startup.
-            log.error("Could not load the model from {}", model, e);
-        }
-    }
-
-    private void loadModel(Path model) throws Exception {
-        WhisperJNI.loadLibrary();
-        if (!props.asr().verboseModelLog()) {
-            // Otherwise whisper.cpp floods the console. Turn it on in configuration when
-            // you want to see which backend it chose — that is the only way to tell
-            // whether Metal is doing the work or we are on the CPU.
-            WhisperJNI.setLibraryLogger(null);
-        }
-        whisper = new WhisperJNI();
-
-        long started = System.currentTimeMillis();
-        context = whisper.init(model);
-        log.info("Model {} loaded in {} ms ({} threads)", model.getFileName(),
-                System.currentTimeMillis() - started, props.effectiveThreads());
-    }
-
-    @Override
     public String transcribe(float[] samples, Request request) {
-        if (samples.length == 0 || !isReady()) {
+        if (samples.length == 0) {
             return "";
         }
         WhisperFullParams params = new WhisperFullParams(WhisperSamplingStrategy.GREEDY);
@@ -119,7 +169,7 @@ public class WhisperCppEngine implements TranscriptionEngine, InitializingBean, 
         params.translate = false;
         // Without this the model will "guess the continuation" of the previous call.
         params.noContext = true;
-        // Two guards against hallucination on quiet audio — the third (a length gate)
+        // Two guards against hallucination on quiet audio. The third (a length gate)
         // lives in DictationSession, the fourth (VAD) is still to come.
         params.suppressBlank = true;
         params.suppressNonSpeechTokens = true;
@@ -128,44 +178,65 @@ public class WhisperCppEngine implements TranscriptionEngine, InitializingBean, 
         synchronized (lock) {
             WhisperContext context = this.context;
             if (context == null) {
-                return ""; // closed by destroy() while this call waited for the lock
+                return ""; // closed while this call waited for the lock
             }
-            int result = whisper.full(context, params, samples, samples.length);
-            if (result != 0) {
-                log.warn("whisper.full returned {}", result);
+            try {
+                int result = whisper.full(context, params, samples, samples.length);
+                if (result != 0) {
+                    log.warn("whisper.full returned {}", result);
+                    return "";
+                }
+                StringBuilder text = new StringBuilder();
+                int segments = whisper.fullNSegments(context);
+                for (int i = 0; i < segments; i++) {
+                    text.append(whisper.fullGetSegmentText(context, i));
+                }
+                return text.toString().trim();
+            } catch (RuntimeException | LinkageError e) {
+                log.error("whisper.cpp failed on {} samples", samples.length, e);
                 return "";
             }
-            StringBuilder text = new StringBuilder();
-            int segments = whisper.fullNSegments(context);
-            for (int i = 0; i < segments; i++) {
-                text.append(whisper.fullGetSegmentText(context, i));
-            }
-            return text.toString().trim();
         }
     }
 
     /**
      * Whisper's encoder chews through a full 30 seconds by default, no matter how much
-     * you actually recorded — and that is the fixed cost which dominates everything else
+     * you actually recorded, and that is the fixed cost which dominates everything else
      * on a two-second utterance. {@code audioCtx} trims the encoder input to the real
      * length of the recording.
      *
      * <p>The arithmetic: one mel frame is 160 samples and the encoder's convolution halves
-     * them, so the context is {@code samples / 320}. A full 30 s gives 1500 — exactly the
+     * them, so the context is {@code samples / 320}. A full 30 s gives 1500, exactly the
      * model's default.
      *
      * <p>The padding is deliberate: trimming too tightly damages the end of an utterance.
      * If quality drops, raise the padding or turn trimming off and compare.
      *
-     * @return 0 when trimming is disabled — whisper.cpp then uses the full value
+     * <p>Recordings longer than 30 s are not cut by this. From about 28 s the value is
+     * 1500, the model's own, and whisper.cpp then walks the audio in 30-second windows as
+     * it does without trimming.
+     *
+     * @return 0 when trimming is disabled, and whisper.cpp then uses the full value
      */
     private int audioContextFor(int samples) {
         if (!props.asr().trimAudioContext()) {
             return 0;
         }
-        int trimmed = trimmedAudioContext(samples, props.asr().audioContextPadding());
+        int padding = props.asr().audioContextPadding();
+        int trimmed = floorForEveryLength < 0
+                ? trimmedAudioContext(samples, padding)
+                : trimmedAudioContext(samples, padding, floorForEveryLength);
         log.debug("audioCtx {} instead of 1500 ({} samples)", trimmed, samples);
         return trimmed;
+    }
+
+    /** A negative value goes back to the rule the application uses. */
+    void floorForEveryLength(int frames) {
+        floorForEveryLength = frames;
+    }
+
+    static int trimmedAudioContext(int samples, int padding) {
+        return trimmedAudioContext(samples, padding, samples < SHORT_SAMPLES ? MIN_AUDIO_CONTEXT : 0);
     }
 
     /**
@@ -177,21 +248,19 @@ public class WhisperCppEngine implements TranscriptionEngine, InitializingBean, 
      * large-v3-turbo: 257, 1297, 1298 and 1299 abort, every multiple of 4 from 148 to 1500
      * passes. Without the rounding three dictations in four longer than about three seconds
      * killed the application.
+     *
+     * <p>The floor, for short recordings (see {@link #MIN_AUDIO_CONTEXT}), is applied
+     * before the rounding, so whatever it is set to, the result still obeys the rule above.
      */
-    static int trimmedAudioContext(int samples, int padding) {
-        int needed = (samples + 319) / 320 + padding;
+    static int trimmedAudioContext(int samples, int padding, int floor) {
+        int needed = Math.max((samples + 319) / 320 + padding, floor);
         return Math.clamp((needed + 3) & ~3, 128, 1500);
     }
 
     /**
-     * Under the same lock as transcription: quitting while whisper.full() runs used to free
-     * the context out from under the native call.
+     * Under the same lock as transcription: quitting, or switching models, while
+     * whisper.full() runs used to free the context out from under the native call.
      */
-    @Override
-    public void destroy() {
-        close();
-    }
-
     @Override
     public void close() {
         synchronized (lock) {

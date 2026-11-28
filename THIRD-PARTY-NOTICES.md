@@ -7,6 +7,8 @@ components below, each under its own licence. Their full licence texts follow th
 |---|---|---|---|
 | whisper.cpp and ggml (inside whisper-jni) | 1.7.1 | MIT | https://github.com/ggml-org/whisper.cpp |
 | whisper-jni | 1.7.1 | Apache-2.0 | https://github.com/GiviMAD/whisper-jni |
+| sherpa-onnx (Java classes and the native bridge, prebuilt by its project) | 2.0.3 | Apache-2.0 | https://github.com/k2-fsa/sherpa-onnx |
+| ONNX Runtime (inside sherpa-onnx's native library package, prebuilt) | 1.28.2 | MIT | https://github.com/microsoft/onnxruntime |
 | sqlite-jdbc | 3.50.3.0 | Apache-2.0; parts BSD-2-Clause (see below) | https://github.com/xerial/sqlite-jdbc |
 | SQLite (inside sqlite-jdbc) | 3.50.3 | Public domain | https://sqlite.org |
 | Spring Framework | 7.0.8 | Apache-2.0 | https://github.com/spring-projects/spring-framework |
@@ -21,8 +23,24 @@ components below, each under its own licence. Their full licence texts follow th
 | Jakarta Annotations API | 3.0.0 | EPL-2.0 or GPL-2.0 with Classpath Exception, used under the latter | https://github.com/jakartaee/common-annotations-api |
 | Java runtime (OpenJDK) | 25 | GPL-2.0 with Classpath Exception | the licence texts ship with the runtime in `Contents/runtime/Contents/Home/legal/` |
 
-The speech model (whisper large-v3-turbo, MIT, by OpenAI) is not part of the bundle; the
-application downloads it from Hugging Face on first run.
+No speech model is part of the bundle. The application downloads the one the user picks
+from Hugging Face, and each comes under its own licence:
+
+| Model | Licence | By | Fetched from |
+|---|---|---|---|
+| Whisper large-v3-turbo, large-v3, small and base, as ggml files | MIT | OpenAI; converted by the whisper.cpp project | https://huggingface.co/ggerganov/whisper.cpp |
+| Parakeet TDT 0.6B v3, int8 ONNX export | CC-BY-4.0 | NVIDIA; exported by the sherpa-onnx project | https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8 |
+| Moonshine base, English, quantized | MIT | Useful Sensors, Inc. (Moonshine AI); packaged by the sherpa-onnx project | https://huggingface.co/csukuangfj2/sherpa-onnx-moonshine-base-en-quantized-2026-02-27 |
+
+Parakeet TDT 0.6B v3 is NVIDIA's model `nvidia/parakeet-tdt-0.6b-v3`, used unchanged apart
+from the ONNX export and int8 quantisation done by the sherpa-onnx project, under the
+Creative Commons Attribution 4.0 International licence
+(https://creativecommons.org/licenses/by/4.0/). NVIDIA does not endorse Viskly.
+
+The sherpa-onnx and ONNX Runtime libraries in the bundle are the binaries the sherpa-onnx
+project publishes with its release, signed again with the signature of this application.
+ONNX Runtime in turn contains code from other projects; their notices are in
+https://github.com/microsoft/onnxruntime/blob/v1.28.2/ThirdPartyNotices.txt.
 
 Logback is a separate library inside the application jar and may be replaced with a
 modified version, as the LGPL-2.1 requires.
@@ -33,6 +51,32 @@ modified version, as the LGPL-2.1 requires.
 MIT License
 
 Copyright (c) 2023-2024 The ggml authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## ONNX Runtime: MIT License
+
+```
+MIT License
+
+Copyright (c) Microsoft Corporation
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -113,8 +157,8 @@ SUCH DAMAGE.
 
 ## Apache License 2.0
 
-Applies to whisper-jni, sqlite-jdbc, Spring Framework, Spring Boot, Micrometer, Apache
-Log4j, Apache Commons Logging, SnakeYAML and JSpecify.
+Applies to whisper-jni, sherpa-onnx, sqlite-jdbc, Spring Framework, Spring Boot,
+Micrometer, Apache Log4j, Apache Commons Logging, SnakeYAML and JSpecify.
 
 ```
 

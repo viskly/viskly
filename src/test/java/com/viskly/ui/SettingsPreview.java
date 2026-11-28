@@ -27,7 +27,7 @@ import javax.swing.JTextArea;
 import javax.swing.JTextField;
 import javax.swing.SwingUtilities;
 
-import com.viskly.asr.WhisperCppEngine;
+import com.viskly.asr.SpeechEngine;
 import com.viskly.audio.MicrophoneCapture;
 import com.viskly.audio.MicrophoneConsent;
 import com.viskly.audio.PreviewMicrophone;
@@ -112,8 +112,9 @@ public final class SettingsPreview {
         MicrophoneCapture microphone = PreviewMicrophone.started(settings,
                 List.of("MacBook Pro Microphone", "AirPods Pro", "Webcam C920"), true, consent::get);
 
-        SettingsWindow window = new SettingsWindow(settings, new ModelStore(props, settings),
-                new WhisperCppEngine(props, settings), history, new NoShortcut(),
+        ModelStore models = new ModelStore(props, settings);
+        SettingsWindow window = new SettingsWindow(settings, models,
+                new SpeechEngine(models, props), history, new NoShortcut(),
                 new NoPaste(canPaste), new UpdateCheck(), microphone, dictionary, snippets);
 
         if (args.length == 0) {
