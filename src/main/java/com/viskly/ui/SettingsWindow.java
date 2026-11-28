@@ -130,6 +130,8 @@ public class SettingsWindow {
     private PermissionCard accessibilityCard;
     private Timer permissionsPoll;
     private int section = MODEL;
+    /** The window opens by itself for a missing model once, not after every failed load. */
+    private final AtomicBoolean openedForModel = new AtomicBoolean();
 
     // Marked because of the second constructor, which the preview uses; see Settings.
     @Autowired
@@ -168,9 +170,23 @@ public class SettingsWindow {
      */
     @EventListener(ApplicationReadyEvent.class)
     public void onReady() {
-        if (!engine.isReady()) {
+        // The model loads behind the menu bar icon now, so "not ready" at this point is
+        // the normal case for a few seconds. Opening the window then would do it at every
+        // launch; the verdict is taken when the load has ended, however it went.
+        engine.onChange(this::onEngineChange);
+        onEngineChange();
+    }
+
+    private void onEngineChange() {
+        if (!engine.isStarting() && !engine.isReady() && !engine.isSwitching()
+                && openedForModel.compareAndSet(false, true)) {
             show(MODEL);
         }
+        SwingUtilities.invokeLater(() -> {
+            if (frame != null && frame.isVisible()) {
+                refresh();
+            }
+        });
     }
 
     @EventListener
@@ -180,7 +196,7 @@ public class SettingsWindow {
 
     /** Opened from the menu bar. */
     public void show() {
-        show(engine.isReady() ? GENERAL : MODEL);
+        show(engine.isReady() || engine.isStarting() ? GENERAL : MODEL);
     }
 
     void show(int section) {
