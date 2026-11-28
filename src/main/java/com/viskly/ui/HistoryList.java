@@ -140,6 +140,14 @@ public class HistoryList extends JPanel {
         count();
     }
 
+    /**
+     * The news that the history may have changed, from an owner that has no rows to hand
+     * over: the store is asked, off the event thread, for whatever the search field says.
+     */
+    public void reload() {
+        refresh();
+    }
+
     /** Asks the store again for whatever the search field says. Returns at once. */
     private void refresh() {
         if (store == null) {
@@ -194,7 +202,7 @@ public class HistoryList extends JPanel {
             // history is something the user finds out about from the size of the file.
             return String.format("The latest %,d of %,d", shown, total);
         }
-        return total == 0 ? "" : total == 1 ? "1 dictation" : String.format("%,d dictations", total);
+        return total == 0 ? "" : Entries.count(total, "dictation", "dictations");
     }
 
     private void show(List<Dictation> next, String query) {
@@ -294,7 +302,7 @@ public class HistoryList extends JPanel {
             Color colour = Ink.FAINT;
             try {
                 int written = HistoryExport.write(store, target, ZoneId.systemDefault());
-                message = (written == 1 ? "1 dictation" : String.format("%,d dictations", written))
+                message = Entries.count(written, "dictation", "dictations")
                         + " exported to " + target.getFileName();
             } catch (IOException | RuntimeException e) {
                 log.warn("Could not export the history to {}", target, e);

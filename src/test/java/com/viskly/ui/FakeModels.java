@@ -19,6 +19,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 
 import com.sun.net.httpserver.HttpExchange;
@@ -67,6 +68,13 @@ final class FakeModels implements AutoCloseable {
         volatile int status;
         /** Sends something other than what the checksum expects. */
         volatile boolean damaged;
+        /**
+         * Answers a request for the rest of a file with the whole file and a 200, as a
+         * proxy that does not pass the Range header on does.
+         */
+        volatile boolean ignoresRange;
+        /** Added to {@link #cutAfter} after every response it cut: each gets a little further. */
+        volatile long cutGrowth;
     }
 
     final Path directory;
@@ -79,6 +87,8 @@ final class FakeModels implements AutoCloseable {
     final Map<String, String> broken = new ConcurrentHashMap<>();
     /** How long a load takes. */
     volatile long loadMillis;
+    /** While set, a load waits here until it is released: a load of a known length. */
+    volatile CountDownLatch loadGate;
 
     private final HttpServer server;
     private final Map<String, Line> lines = new ConcurrentHashMap<>();
@@ -170,6 +180,10 @@ final class FakeModels implements AutoCloseable {
     private TranscriptionEngine load(InstalledModel model) throws ModelLoadException {
         try {
             Thread.sleep(loadMillis);
+            CountDownLatch gate = loadGate;
+            if (gate != null) {
+                gate.await();
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
@@ -205,7 +219,8 @@ final class FakeModels implements AutoCloseable {
             exchange.close();
             return;
         }
-        long from = range == null ? 0 : Long.parseLong(range.replace("bytes=", "").replace("-", ""));
+        long from = range == null || line.ignoresRange
+                ? 0 : Long.parseLong(range.replace("bytes=", "").replace("-", ""));
         if (from >= size) {
             exchange.sendResponseHeaders(416, -1);
             exchange.close();
@@ -227,6 +242,7 @@ final class FakeModels implements AutoCloseable {
                     // Fewer bytes than promised: closing now is what a reset looks like
                     // from the other end.
                     exchange.close();
+                    line.cutAfter = cut + line.cutGrowth;
                     return;
                 }
                 if (sent >= line.fast) {
@@ -271,6 +287,11 @@ final class FakeModels implements AutoCloseable {
     @Override
     public void close() {
         closed = true;
+        // A load left waiting would hold the engine's lock, and destroy() below with it.
+        CountDownLatch gate = loadGate;
+        if (gate != null) {
+            gate.countDown();
+        }
         held.forEach(Thread::interrupt);
         server.stop(0);
         engine.destroy();

@@ -6,8 +6,10 @@ package com.viskly.ui;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 
 import com.viskly.asr.SpeechEngine;
@@ -82,7 +84,9 @@ final class ModelRows {
      * @param actions   the main one first
      * @param primary   the main action is what this screen is waiting for
      * @param blocked   why the main action cannot be pressed right now; empty when it can.
-     *                  The button stays where it is, greyed: a card that loses its button
+     *                  For a model on disk it holds Delete back as well: the reason there
+     *                  is always a load, and a file must not go while one runs. The
+     *                  buttons stay where they are, greyed: a card that loses its button
      *                  for two seconds lays its text out again twice.
      */
     record Row(String key, String id, InstalledModel installed, String name, String goodFor,
@@ -104,27 +108,85 @@ final class ModelRows {
     record Dictation(String text, Tone tone) {
     }
 
+    // ------------------------------------------------------------------ the disk
+
+    /**
+     * What the store says, read once. Everything else on this page is worked out from one
+     * of these, the engine and the activity, which answer from memory.
+     *
+     * <p>The store answers from the disk: listing what is installed stats every file of
+     * the catalogue and lists the folder, and the size of an unfinished download is two
+     * more stats per file. Asked separately by the cards, the summary and the sidebar,
+     * that was the same folder read four times over for one repaint, on the event thread,
+     * several times a second while a download ran. Reading it is for another thread; see
+     * {@link Latest}.
+     *
+     * @param selected   the model the settings name, when it is on disk
+     * @param unfinished bytes on disk of each catalogue model that is not installed, by id
+     */
+    record Disk(List<ModelSpec> catalogue, Path directory, List<InstalledModel> installed,
+                Optional<InstalledModel> selected, Map<String, Long> unfinished) {
+
+        static Disk read(ModelStore store) {
+            List<InstalledModel> installed = store.installed();
+            Map<String, Long> unfinished = new HashMap<>();
+            for (ModelSpec spec : store.catalogue()) {
+                if (installed.stream().noneMatch(model -> model.id().equals(spec.id()))) {
+                    unfinished.put(spec.id(), store.diskUse(spec.id()));
+                }
+            }
+            return new Disk(store.catalogue(), store.directory(), installed, store.selected(),
+                    Map.copyOf(unfinished));
+        }
+
+        long unfinished(String id) {
+            return unfinished.getOrDefault(id, 0L);
+        }
+    }
+
+    /**
+     * Where the model being loaded is, or null while none is. A switch the user asked for
+     * is known to the activity. The load at startup is not: the engine begins it by itself
+     * before there is a window, and what it loads is what the settings name. Without this
+     * that model was listed as installed, with a Use and a Delete button, while the
+     * runtime was reading its file.
+     */
+    private static Path loading(Disk disk, SpeechEngine engine, ModelActivity activity) {
+        return activity.loading().orElseGet(() -> engine.isStarting() || engine.isSwitching()
+                ? disk.selected().map(InstalledModel::location).orElse(null) : null);
+    }
+
+    /** True while a model is being loaded, by whoever and whichever. */
+    private static boolean busy(SpeechEngine engine, ModelActivity activity) {
+        return activity.loading().isPresent() || engine.isStarting() || engine.isSwitching();
+    }
+
     // ------------------------------------------------------------------ the cards
 
-    /** The model in use first, then what is installed, then the rest in catalogue order. */
     static List<Row> rows(ModelStore store, SpeechEngine engine, ModelActivity activity) {
+        return rows(Disk.read(store), engine, activity);
+    }
+
+    /** The model in use first, then what is installed, then the rest in catalogue order. */
+    static List<Row> rows(Disk disk, SpeechEngine engine, ModelActivity activity) {
         Optional<InstalledModel> active = engine.activeModel();
         Optional<ModelActivity.Transfer> transfer = activity.transfer();
-        Path loading = activity.loading().orElse(null);
+        boolean busy = busy(engine, activity);
+        Path loading = loading(disk, engine, activity);
         Optional<SpeechEngine.LoadFailure> failure = engine.lastFailure();
-        List<InstalledModel> installed = store.installed();
+        List<InstalledModel> installed = disk.installed();
 
         List<Row> rows = new ArrayList<>();
-        for (ModelSpec spec : store.catalogue()) {
+        for (ModelSpec spec : disk.catalogue()) {
             InstalledModel here = installed.stream()
                     .filter(model -> model.id().equals(spec.id())).findFirst().orElse(null);
             rows.add(here != null
-                    ? onDisk(here, spec, store, active, loading, failure)
-                    : toFetch(spec, store, activity, transfer));
+                    ? onDisk(here, spec, disk, active, loading, busy, failure)
+                    : toFetch(spec, disk, activity, transfer));
         }
         for (InstalledModel model : installed) {
             if (model.custom()) {
-                rows.add(onDisk(model, null, store, active, loading, failure));
+                rows.add(onDisk(model, null, disk, active, loading, busy, failure));
             }
         }
         rows.sort(Comparator.comparingInt(ModelRows::rank)); // stable: the order above within a rank
@@ -132,7 +194,7 @@ final class ModelRows {
         // With nothing in use there is one thing to do on this screen, and the first card
         // that can do it carries the one bright button: Use for a model already here,
         // Download for the recommended one on a fresh install.
-        if (active.isEmpty() && loading == null && transfer.isEmpty() && !engine.isSwitching()) {
+        if (active.isEmpty() && !busy && transfer.isEmpty()) {
             for (int i = 0; i < rows.size(); i++) {
                 Row row = rows.get(i);
                 if (!row.actions().isEmpty() && row.actions().getFirst() != Action.CANCEL
@@ -154,8 +216,8 @@ final class ModelRows {
         };
     }
 
-    private static Row onDisk(InstalledModel model, ModelSpec spec, ModelStore store,
-                              Optional<InstalledModel> active, Path loading,
+    private static Row onDisk(InstalledModel model, ModelSpec spec, Disk disk,
+                              Optional<InstalledModel> active, Path loading, boolean busy,
                               Optional<SpeechEngine.LoadFailure> failure) {
         boolean inUse = active.filter(a -> a.location().equals(model.location())).isPresent();
         boolean isLoading = model.location().equals(loading);
@@ -164,10 +226,7 @@ final class ModelRows {
         // The store refuses to delete a file outside its folder: a path somebody wrote into
         // the settings by hand is theirs. No button is better than one that does nothing.
         boolean deletable = !model.custom()
-                || store.directory().equals(model.location().toAbsolutePath().normalize().getParent());
-        // One load at a time; the engine would queue a second, and two cards saying
-        // "loading" is not something anybody asked for.
-        boolean busy = loading != null;
+                || disk.directory().equals(model.location().toAbsolutePath().normalize().getParent());
 
         State state;
         Tone tone;
@@ -220,14 +279,18 @@ final class ModelRows {
                 spec != null ? spec.goodFor()
                         : "A file you added. Viskly knows its size, not what it was trained on.",
                 facts, state, tone, badge, status, model.bytes(), progress, actions, false,
-                busy && !actions.isEmpty() && actions.getFirst() != Action.DELETE
-                        ? "Another model is being loaded." : "");
+                // One load at a time; the engine would queue a second, and two cards
+                // saying "loading" is not something anybody asked for. And nothing is
+                // deleted meanwhile: the model that was in use is freed before a large one
+                // is loaded and is what the engine goes back to if that fails, and the
+                // file of the one being loaded is open in the runtime.
+                busy && !actions.isEmpty() ? "Another model is being loaded." : "");
     }
 
-    private static Row toFetch(ModelSpec spec, ModelStore store, ModelActivity activity,
+    private static Row toFetch(ModelSpec spec, Disk disk, ModelActivity activity,
                                Optional<ModelActivity.Transfer> transfer) {
         long total = spec.downloadBytes();
-        long kept = Math.min(store.diskUse(spec.id()), total);
+        long kept = Math.min(disk.unfinished(spec.id()), total);
         Optional<ModelActivity.Transfer> mine = transfer.filter(t -> t.id().equals(spec.id()));
         Optional<ModelActivity.Problem> problem = activity.problem(spec.id());
         String blocked = transfer.isPresent() && mine.isEmpty()
@@ -292,8 +355,11 @@ final class ModelRows {
             state = State.INTERRUPTED;
             tone = Tone.BUSY;
             badge = "INTERRUPTED";
+            // After a download that was given up because the server would not continue
+            // it, promising that Resume continues would be promising what just failed.
             status = interruption(problem.get().message()) + " " + of(kept, total)
-                    + " are on disk, and Resume continues from there.";
+                    + (problem.get().startedOver() ? " are on disk. Resume tries once more."
+                            : " are on disk, and Resume continues from there.");
             progress = (float) ((double) kept / total);
             actions.add(Action.RESUME);
             actions.add(Action.DISCARD);
@@ -347,15 +413,14 @@ final class ModelRows {
     // ------------------------------------------------------------------ the section
 
     static Summary summary(ModelStore store, SpeechEngine engine, ModelActivity activity) {
-        List<InstalledModel> installed = store.installed();
+        return summary(Disk.read(store), engine, activity);
+    }
+
+    static Summary summary(Disk disk, SpeechEngine engine, ModelActivity activity) {
+        List<InstalledModel> installed = disk.installed();
         long bytes = installed.stream().mapToLong(InstalledModel::bytes).sum();
-        long unfinished = 0;
-        for (ModelSpec spec : store.catalogue()) {
-            if (installed.stream().noneMatch(model -> model.id().equals(spec.id()))) {
-                unfinished += store.diskUse(spec.id());
-            }
-        }
-        String folder = tilde(store.directory());
+        long unfinished = disk.unfinished().values().stream().mapToLong(Long::longValue).sum();
+        String folder = tilde(disk.directory());
         String line;
         if (installed.isEmpty()) {
             line = "Nothing is installed yet. A model is downloaded once, checked against its "
@@ -369,7 +434,7 @@ final class ModelRows {
         if (engine.activeModel().isPresent()) {
             return new Summary("Ready", Tone.OK, line);
         }
-        if (engine.isSwitching() || activity.loading().isPresent()) {
+        if (busy(engine, activity)) {
             return new Summary("Loading", Tone.BUSY, line);
         }
         if (activity.transfer().isPresent()) {
@@ -388,12 +453,17 @@ final class ModelRows {
      */
     static Dictation dictation(ModelStore store, SpeechEngine engine, ModelActivity activity,
                                boolean shortcutActive, String keyLabel) {
+        return dictation(Disk.read(store), engine, activity, shortcutActive, keyLabel);
+    }
+
+    static Dictation dictation(Disk disk, SpeechEngine engine, ModelActivity activity,
+                               boolean shortcutActive, String keyLabel) {
         if (engine.activeModel().isPresent()) {
             return shortcutActive
                     ? new Dictation("Listening on " + keyLabel, Tone.OK)
                     : new Dictation("Off: the shortcut is not installed", Tone.BAD);
         }
-        if (engine.isSwitching() || activity.loading().isPresent()) {
+        if (busy(engine, activity)) {
             return new Dictation("Loading the model", Tone.BUSY);
         }
         if (activity.transfer().isPresent()) {
@@ -402,7 +472,7 @@ final class ModelRows {
         if (engine.lastFailure().isPresent()) {
             return new Dictation("Off: model did not load", Tone.BAD);
         }
-        return new Dictation(store.installed().isEmpty()
+        return new Dictation(disk.installed().isEmpty()
                 ? "Off: no model installed" : "Off: no model in use", Tone.BAD);
     }
 

@@ -70,7 +70,11 @@ final class Entries {
                 .replaceAll("[ \\t]+", " ");
     }
 
+    /**
+     * "1 dictation", "1,234 dictations". Grouped, because the history is the one list here
+     * that gets into the thousands.
+     */
     static String count(int number, String one, String many) {
-        return number == 1 ? "1 " + one : number + " " + many;
+        return number == 1 ? "1 " + one : String.format("%,d %s", number, many);
     }
 }

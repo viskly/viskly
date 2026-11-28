@@ -6,8 +6,10 @@ package com.viskly.ui;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
+import java.util.stream.Collectors;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -43,6 +45,14 @@ import com.viskly.model.ModelStore;
  * still gets there; attempts that bring nothing are spaced further and further apart and
  * given up after the last delay. Cancel ends the waiting too.
  *
+ * <p>That alone has no end where the server does not resume. A proxy that answers a
+ * request for the rest of a file with the whole file makes every attempt start at zero,
+ * and on a line that drops, any attempt that happens to get further than the one before
+ * counts as progress. So the bytes fetched are added up over all attempts, and a download
+ * that has fetched {@value #MOST_TIMES_OVER} times the size of its model without finishing
+ * is given up as interrupted. A line that only drops never comes near that: with resuming,
+ * each byte is fetched once.
+ *
  * <p><b>Threads.</b> Everything here may be called from the event thread and returns at
  * once; the work runs on threads of its own. The listener is called from those threads,
  * up to a few times a second, and has to take itself to the event thread.
@@ -56,6 +66,13 @@ final class ModelActivity {
      * brought nothing. After the last one the download is reported as interrupted.
      */
     private static final long[] RETRY_DELAYS_MILLIS = {3_000, 10_000, 30_000, 60_000};
+    /**
+     * How many times the size of a model its download may fetch before it is given up.
+     * Three, so that one fresh start after a damaged file and a retry or two on top of it
+     * still fit, and a download that goes round in circles does not go on all night with
+     * the window closed.
+     */
+    static final int MOST_TIMES_OVER = 3;
     /** How often the bytes on disk are looked at while a transfer runs. */
     private static final long TICK_MILLIS = 1_000;
     /** The store reports once per megabyte; more often than this the window gains nothing. */
@@ -87,11 +104,23 @@ final class ModelActivity {
     /**
      * How the last download of a model ended, when it did not end well.
      *
-     * @param message   the store's own sentence
-     * @param resumable part of the model is on disk and the next attempt continues from it
+     * @param message     the store's own sentence, or the one about going round in circles
+     * @param resumable   part of the model is on disk and the next attempt continues from it
+     * @param startedOver given up after fetching the model several times over: this server
+     *                    does not continue a download, so "continues" is not to be promised
      */
-    record Problem(String message, boolean resumable) {
+    record Problem(String message, boolean resumable, boolean startedOver) {
+
+        Problem(String message, boolean resumable) {
+            this(message, resumable, false);
+        }
     }
+
+    /** What the card says when a download is given up for fetching the same bytes again. */
+    static final String IN_CIRCLES = "The download kept starting from the beginning: the "
+            + "connection drops, and the server, or a proxy on the way to it, does not "
+            + "continue where it stopped. Stopped after fetching " + MOST_TIMES_OVER
+            + " times the size of the model.";
 
     private final ModelStore store;
     private final SpeechEngine engine;
@@ -110,6 +139,8 @@ final class ModelActivity {
     private long total;
     /** The most this attempt has reported; less on disk afterwards means bytes were discarded. */
     private long peak;
+    /** Where this attempt began: what was kept, or zero when the server would not resume. */
+    private long attemptFrom;
     private boolean firstReport;
     private long lastGain;
     private long retryAt;
@@ -228,11 +259,14 @@ final class ModelActivity {
 
     private void run(String modelId) {
         int fruitless = 0;
+        long size = store.spec(modelId).map(spec -> spec.downloadBytes()).orElse(0L);
+        long fetched = 0;
         try {
             while (true) {
                 long before = store.diskUse(modelId);
                 synchronized (lock) {
                     peak = 0;
+                    attemptFrom = 0;
                     firstReport = true;
                 }
                 ModelDownload[] last = new ModelDownload[1];
@@ -257,6 +291,13 @@ final class ModelActivity {
                         return;
                     }
                     discarded = after < peak;
+                    fetched += Math.max(0, peak - attemptFrom);
+                }
+                if (partial && !discarded && size > 0 && fetched > MOST_TIMES_OVER * size) {
+                    log.warn("Download of {} given up: {} bytes fetched for a model of {}, "
+                            + "the last attempt ended with: {}", modelId, fetched, size, end.message());
+                    problems.put(modelId, new Problem(IN_CIRCLES, true, true));
+                    return;
                 }
                 fruitless = after > before ? 0 : fruitless + 1;
                 if (!partial || discarded || fruitless >= retryDelays.length) {
@@ -305,6 +346,7 @@ final class ModelActivity {
                     // Where this attempt starts. Lower than before when the server would
                     // not resume and the file is fetched from its beginning.
                     firstReport = false;
+                    attemptFrom = update.received();
                     received = update.received();
                     lastGain = now;
                     rate.restart();
@@ -424,9 +466,13 @@ final class ModelActivity {
 
     // ------------------------------------------------------------------ using and removing
 
-    /** Loads an installed model and makes it the one in use. Ignored while another loads. */
+    /**
+     * Loads an installed model and makes it the one in use. Ignored while another loads,
+     * the one the engine began by itself at startup included: the button that leads here
+     * is greyed then, but the press may have been on its way.
+     */
     void use(InstalledModel model) {
-        if (loading != null) {
+        if (loading != null || engine.isStarting()) {
             return;
         }
         loading = model.location();
@@ -446,8 +492,18 @@ final class ModelActivity {
         }
     }
 
-    /** @return false when the store refused: the model is in use, or is not in its folder */
+    /**
+     * @return false when nothing was removed: the model is in use, is not in the store's
+     *         folder, or a model is being loaded
+     */
     boolean delete(InstalledModel model) {
+        // The card greys Delete while a model loads, and the question that follows the
+        // button takes as long to answer as the user likes. A load may have begun by then:
+        // of this very file, or of another with this one freed to make room and due to be
+        // loaded again if that fails.
+        if (loading != null || engine.isStarting() || engine.isSwitching()) {
+            return false;
+        }
         boolean removed = store.delete(model);
         if (removed && !model.custom()) {
             problems.remove(model.id());
@@ -474,6 +530,11 @@ final class ModelActivity {
      * again if it will not load. A file picked by hand is meant to be used, so unlike a
      * download it is switched to whatever is in use; when that fails the model in use
      * stays, and a copy that cannot work does not stay on disk to be tried at every launch.
+     *
+     * <p>Only a copy, though. The store does not always make one: picked from inside the
+     * models folder, or identical to a file already there, the model it hands back is the
+     * file that was there before. Removing that because it would not load would delete
+     * the user's own file, so what was in the folder beforehand is noted and left alone.
      */
     void install(Path source) {
         if (installing) {
@@ -485,6 +546,8 @@ final class ModelActivity {
         Thread.ofVirtual().name("viskly-model-install").start(() -> {
             try {
                 ModelDownload[] last = new ModelDownload[1];
+                Set<Path> before = store.installed().stream()
+                        .map(model -> place(model.location())).collect(Collectors.toSet());
                 Optional<InstalledModel> copy = store.install(source, update -> last[0] = update);
                 if (copy.isEmpty()) {
                     notice = last[0] == null ? "That file could not be added." : last[0].message();
@@ -493,8 +556,12 @@ final class ModelActivity {
                 if (!load(copy.get())) {
                     String why = engine.lastFailure().map(SpeechEngine.LoadFailure::reason)
                             .orElse("It would not load.");
-                    boolean removed = store.delete(copy.get());
-                    notice = source.getFileName() + " was not added. " + why
+                    boolean made = !before.contains(place(copy.get().location()));
+                    boolean removed = made && store.delete(copy.get());
+                    // By the name it has in the folder, which need not be the name it
+                    // came with: the store renames rather than overwrite.
+                    notice = copy.get().name() + (made ? " was not added. "
+                            : " was in the models folder already and would not load. ") + why
                             + (removed ? " The copy has been removed." : "")
                             + engine.activeModel().map(model -> " " + model.name()
                             + " is still in use.").orElse("");
@@ -507,6 +574,10 @@ final class ModelActivity {
                 changed();
             }
         });
+    }
+
+    private static Path place(Path file) {
+        return file.toAbsolutePath().normalize();
     }
 
     private void changed() {

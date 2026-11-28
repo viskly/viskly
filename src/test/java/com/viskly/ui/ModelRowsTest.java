@@ -5,14 +5,17 @@ package com.viskly.ui;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import com.viskly.model.InstalledModel;
 import com.viskly.ui.ModelRows.Action;
 import com.viskly.ui.ModelRows.Row;
 import com.viskly.ui.ModelRows.State;
@@ -164,6 +167,108 @@ class ModelRowsTest {
         assertThat(own.name()).isEqualTo("mine");
         assertThat(own.actions()).as("the store would refuse, so it is not offered")
                 .containsExactly(Action.USE);
+    }
+
+    // ---------- a load the window did not start ----------
+
+    private static void await(String what, java.util.function.BooleanSupplier condition)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + 10_000_000_000L;
+        while (!condition.getAsBoolean()) {
+            if (System.nanoTime() > deadline) {
+                throw new AssertionError("Timed out waiting for: " + what);
+            }
+            Thread.sleep(10);
+        }
+    }
+
+    @Test
+    void theModelLoadingAtStartupIsShownAsLoadingAndNothingCanBeUsedOrDeleted() throws Exception {
+        models.seed("turbo");
+        models.seed("base");
+        models.settings.modelId("turbo");
+        models.loadGate = new CountDownLatch(1);
+
+        // What Spring does to the engine at launch: the load begins on a thread of the
+        // engine's own, and the activity, which the window owns, knows nothing of it.
+        models.engine.afterPropertiesSet();
+        assertThat(models.engine.isStarting()).isTrue();
+        assertThat(activity.loading()).isEmpty();
+
+        Row turbo = row("turbo");
+        assertThat(turbo.state()).as("its file is open in the runtime: not 'installed'")
+                .isEqualTo(State.LOADING);
+        assertThat(turbo.actions()).as("neither Use nor Delete").isEmpty();
+        Row base = row("base");
+        assertThat(base.state()).isEqualTo(State.INSTALLED);
+        assertThat(base.actions()).containsExactly(Action.USE, Action.DELETE);
+        assertThat(base.blocked()).as("greyed, both of them, until the load is over")
+                .isEqualTo("Another model is being loaded.");
+        assertThat(rows()).extracting(Row::primary).containsOnly(false);
+        assertThat(ModelRows.summary(models.store, models.engine, activity).heading())
+                .isEqualTo("Loading");
+        assertThat(ModelRows.dictation(models.store, models.engine, activity, true, "R⌘").text())
+                .isEqualTo("Loading the model");
+
+        assertThat(activity.delete(turbo.installed()))
+                .as("a press that was already on its way removes nothing").isFalse();
+        assertThat(activity.delete(base.installed())).isFalse();
+        activity.use(base.installed());
+        assertThat(activity.loading()).as("and starts no second load").isEmpty();
+        assertThat(models.store.isInstalled("turbo")).isTrue();
+        assertThat(models.store.isInstalled("base")).isTrue();
+
+        models.loadGate.countDown();
+        await("the startup load to end", () -> !models.engine.isStarting());
+        assertThat(row("turbo").state()).isEqualTo(State.ACTIVE);
+        assertThat(row("base").blocked()).isEmpty();
+    }
+
+    @Test
+    void duringASwitchThatFreesTheOldModelFirstThatModelCannotBeDeleted() throws Exception {
+        models.seed("turbo");
+        InstalledModel small = models.seed("small");
+        models.engine.switchTo("small");
+        models.loadGate = new CountDownLatch(1);
+
+        // 750 MB beside 400 MB is more than the engine holds at once, so Small is freed
+        // before Turbo loads, and is what the engine goes back to if Turbo fails.
+        activity.use(models.store.installed("turbo").orElseThrow());
+        await("Small to be freed", () -> models.engine.activeModel().isEmpty());
+
+        Row old = row("small");
+        assertThat(old.state()).isEqualTo(State.INSTALLED);
+        assertThat(old.actions()).containsExactly(Action.USE, Action.DELETE);
+        assertThat(old.blocked()).isNotEmpty();
+        assertThat(activity.delete(small)).isFalse();
+        assertThat(models.store.isInstalled("small")).isTrue();
+
+        models.loadGate.countDown();
+        await("the switch to end", () -> activity.loading().isEmpty());
+        assertThat(row("small").blocked()).isEmpty();
+        assertThat(activity.delete(small)).as("and afterwards it can go").isTrue();
+    }
+
+    @Test
+    void oneRefreshReadsTheStoreOnce() throws Exception {
+        models.seed("turbo");
+        Files.write(models.directory.resolve("ggml-small.bin.part"), new byte[1000]);
+        ModelRows.Disk disk = ModelRows.Disk.read(models.store);
+
+        // Whatever happens on disk afterwards, the cards, the heading and the sidebar are
+        // worked out from the one reading: they cannot disagree with each other, and none
+        // of them goes back to the folder.
+        Files.delete(models.store.installed("turbo").orElseThrow().location());
+        Files.delete(models.directory.resolve("ggml-small.bin.part"));
+
+        assertThat(ModelRows.rows(disk, models.engine, activity)).extracting(Row::state)
+                .containsExactly(State.INSTALLED, State.PAUSED, State.NOT_INSTALLED);
+        assertThat(ModelRows.summary(disk, models.engine, activity).line())
+                .startsWith("1 installed, 3 MB in ").contains("of an unfinished download");
+        assertThat(ModelRows.dictation(disk, models.engine, activity, true, "R⌘").text())
+                .isEqualTo("Off: no model in use");
+        assertThat(rows()).as("read again, it is all gone")
+                .extracting(Row::state).containsOnly(State.NOT_INSTALLED);
     }
 
     @Test

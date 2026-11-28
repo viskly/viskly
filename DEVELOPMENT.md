@@ -189,7 +189,15 @@ Every one of these was hit for real. They fail silently, which is why they are l
   a launcher that clears it before the JVM starts.
 - **Spring needs to be told which constructor is its own.** A bean with a second
   constructor for tests (`Settings`, `HistoryStore`) needs `@Autowired` on the other one,
-  or startup fails looking for a no-argument constructor. `WiringTest` catches it.
+  or startup fails looking for a no-argument constructor. Two tests catch it.
+  `WiringTest` builds eight beans of the core (settings, history, the text pipeline, the
+  model store and the engine) in a bare context: it is quick, and when it fails it names
+  the bean. `FullContextTest` starts the application as `main` does, with the real
+  `application.yml`, a temporary home, no display, and only the microphone's input lines
+  and the shortcut bean replaced: it covers every annotated class, found by scanning, so
+  also `TrayUi`, `SettingsWindow`, `RecordingIndicator`, `MicrophoneCapture`, the two
+  `@Configuration` classes and the binding of the properties, and it closes the context
+  as quitting does.
 - **A signed Viskly in /Applications cannot be replaced from a terminal.** Once opened, it
   falls under macOS's App Management protection: even `touch` inside the bundle fails.
   `build-app.sh --install` checks this first and says what to do: allow the terminal under

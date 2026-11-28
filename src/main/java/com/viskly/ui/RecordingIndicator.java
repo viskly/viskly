@@ -133,7 +133,7 @@ public class RecordingIndicator implements SmartLifecycle {
             window.setContentPane(meter);
             fit();
         } catch (RuntimeException | Error e) {
-            log.warn("Could not build the indicator — carrying on without it", e);
+            log.warn("Could not build the indicator: carrying on without it", e);
             window = null;
         }
     }
@@ -167,7 +167,7 @@ public class RecordingIndicator implements SmartLifecycle {
             window.setShape(new RoundRectangle2D.Double(
                     0, 0, size.width, size.height, size.height, size.height));
         } catch (UnsupportedOperationException e) {
-            log.debug("Window shapes unsupported — the indicator will be rectangular");
+            log.debug("Window shapes unsupported: the indicator will be rectangular");
         }
         place();
     }

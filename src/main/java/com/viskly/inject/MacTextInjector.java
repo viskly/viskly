@@ -227,7 +227,7 @@ public final class MacTextInjector implements TextInjector {
                 return (String) clipboard.getData(DataFlavor.stringFlavor);
             }
             if (clipboard.getContents(null) != null) {
-                log.debug("The clipboard held something other than text — that will not be restored");
+                log.debug("The clipboard held something other than text. That will not be restored");
             }
         } catch (Exception e) {
             log.debug("Could not read the clipboard", e);

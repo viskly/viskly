@@ -29,10 +29,30 @@ public class Hint extends JComponent {
     private static final long serialVersionUID = 1L;
 
     private static final int LINE = 18;
+    /** Of a notice: the room above it, and how far its text stands in from its dot. */
+    private static final int ABOVE = 10;
+    private static final int INDENT = 16;
 
+    /** A notice: something that went wrong, as opposed to something that is explained. */
+    private final boolean notice;
     private String text;
 
     public Hint(String text) {
+        this(text, false);
+    }
+
+    /**
+     * A paragraph for something that went wrong and may go away again: marked with a dot
+     * in the accent colour, a step brighter than an explanation, and taking no room at all
+     * while it has nothing to say. It wraps and measures as any other paragraph here,
+     * which is why it is one of these and not a component of its own.
+     */
+    public static Hint notice() {
+        return new Hint("", true);
+    }
+
+    private Hint(String text, boolean notice) {
+        this.notice = notice;
         this.text = text;
         setAlignmentX(LEFT_ALIGNMENT);
         // The number of lines depends on the width, and the width is only known once the
@@ -50,6 +70,11 @@ public class Hint extends JComponent {
 
     /** Replaces the paragraph, for one that reports something that changes. */
     public void text(String value) {
+        // Setting it lays the pane out again, and a paragraph that reports is set every
+        // time what it reports on is looked at, changed or not.
+        if (value.equals(text)) {
+            return;
+        }
         this.text = value;
         revalidate();
         repaint();
@@ -57,6 +82,9 @@ public class Hint extends JComponent {
 
     /** The height this text needs at a given width, for callers that size it themselves. */
     public int heightFor(int width) {
+        if (notice) {
+            return text.isEmpty() ? 0 : ABOVE + wrap(width).size() * LINE + 2;
+        }
         return wrap(width).size() * LINE + 4;
     }
 
@@ -71,18 +99,33 @@ public class Hint extends JComponent {
         return new Dimension(Integer.MAX_VALUE, getPreferredSize().height);
     }
 
+    /** A notice is not squeezable: half a sentence about what went wrong is worse than none. */
+    @Override
+    public Dimension getMinimumSize() {
+        return notice ? new Dimension(0, getPreferredSize().height) : super.getMinimumSize();
+    }
+
     @Override
     protected void paintComponent(Graphics g) {
+        if (notice && text.isEmpty()) {
+            return;
+        }
         Graphics2D g2 = Draw.smooth((Graphics2D) g.create());
-        int y = LINE - 4;
+        int y = notice ? ABOVE + LINE / 2 : LINE - 4;
+        if (notice) {
+            g2.setColor(Ink.ACCENT);
+            g2.fillOval(1, y - 4, 7, 7);
+        }
         for (String line : wrap(getWidth())) {
-            Draw.text(g2, line, Ink.body(12), Ink.FAINT, 0, y);
+            Draw.text(g2, line, Ink.body(12), notice ? Ink.MUTED : Ink.FAINT,
+                    notice ? INDENT : 0, y);
             y += LINE;
         }
         g2.dispose();
     }
 
     private List<String> wrap(int width) {
-        return Draw.wrap(getFontMetrics(Ink.body(12)), text, width);
+        return Draw.wrap(getFontMetrics(Ink.body(12)), text,
+                notice ? Math.max(80, width - INDENT) : width);
     }
 }
