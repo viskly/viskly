@@ -4,6 +4,7 @@
 package com.viskly.session;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.nio.file.Path;
 import java.util.ArrayDeque;
@@ -287,6 +288,65 @@ class DictationSessionTest {
         assertThat(lastEvent(TranscriptReady.class).text()).isEqualTo("hello");
     }
 
+    @Test
+    void anErrorInTheModelStillEndsTheDictationForEveryoneWatching() {
+        // An OutOfMemoryError is not a RuntimeException. It used to leave the pill on
+        // "transcribing" and Escape taken from every other application.
+        engine.error = new OutOfMemoryError("Java heap space");
+        hotkey.press();
+        after(2_000);
+        hotkey.release();
+
+        assertThatThrownBy(this::runTranscription).as("still an Error for the thread it happened on")
+                .isSameAs(engine.error);
+
+        assertThat(lastEvent(DictationDiscarded.class).reason()).isEqualTo(Reason.ERROR);
+        assertThat(events.getLast()).as("a terminal event, and the last one").isInstanceOf(DictationDiscarded.class);
+        assertThat(hotkey.recordingSignals).as("Escape goes back to the frontmost application")
+                .containsExactly(true, false);
+
+        engine.error = null;
+        dictateFor(2_000);
+        assertThat(lastEvent(TranscriptReady.class).text()).as("and the session is not stuck").isEqualTo("hello");
+    }
+
+    @Test
+    void anErrorInAListenerStillEndsTheDictationForEveryoneWatching() {
+        NoClassDefFoundError broken = new NoClassDefFoundError("com/viskly/Gone");
+        onEvent = event -> {
+            if (event instanceof TranscriptReady) {
+                throw broken;
+            }
+        };
+        hotkey.press();
+        after(2_000);
+        hotkey.release();
+
+        assertThatThrownBy(this::runTranscription).isSameAs(broken);
+
+        assertThat(events.getLast()).isInstanceOf(DictationDiscarded.class);
+        assertThat(lastEvent(DictationDiscarded.class).reason()).isEqualTo(Reason.ERROR);
+        assertThat(hotkey.recordingSignals).containsExactly(true, false);
+
+        onEvent = event -> { };
+        dictateFor(2_000);
+        assertThat(events).filteredOn(TranscriptReady.class::isInstance).hasSize(2);
+    }
+
+    @Test
+    void anErrorInACallThatWasAbandonedWithEscapeSaysNothingMore() {
+        hotkey.press();
+        after(2_000);
+        hotkey.release();
+        hotkey.cancel();
+        engine.error = new OutOfMemoryError("Java heap space");
+
+        assertThatThrownBy(this::runTranscription).isSameAs(engine.error);
+
+        assertThat(events).filteredOn(DictationDiscarded.class::isInstance).singleElement()
+                .isEqualTo(new DictationDiscarded(Reason.CANCELLED, "cancelled with Escape while transcribing"));
+    }
+
     // ---------- Escape while the model runs ----------
 
     @Test
@@ -523,9 +583,11 @@ class DictationSessionTest {
 
         after(150);
         hotkey.press();
-        assertThat(events).containsExactly(new RecordingStarted(), new RecordingLatched());
+        assertThat(events).as("not announced while the second press may still become a hold")
+                .containsExactly(new RecordingStarted());
         after(90);
         hotkey.release();
+        assertThat(events).containsExactly(new RecordingStarted(), new RecordingLatched());
         after(400);
         runTimers();
 
@@ -533,6 +595,79 @@ class DictationSessionTest {
         assertThat(microphone.recording).isTrue();
         assertThat(microphone.starts).isEqualTo(1);
         assertThat(hotkey.recordingSignals).as("Escape stays armed with the key up").containsExactly(true);
+    }
+
+    @Test
+    void aTapThenAPressThatIsHeldIsAnOrdinaryDictationThatEndsOnTheRelease() {
+        // Press 100 ms, release, press again inside the window and hold it while speaking.
+        // That used to latch: the release was ignored, the microphone stayed open with no
+        // key held, and whatever was said next was pasted when something finally ended it.
+        microphone.willReturn(seconds(4));
+        hotkey.press();
+        after(100);
+        hotkey.release();
+        after(150);
+        hotkey.press();
+        after(4_000);
+        runTimers(); // the one set for a lone tap, long overdue
+        assertThat(events).containsExactly(new RecordingStarted());
+        assertThat(microphone.recording).isTrue();
+
+        hotkey.release();
+
+        assertThat(microphone.recording).as("letting go ends it").isFalse();
+        assertThat(events).noneMatch(RecordingLatched.class::isInstance);
+        runTranscription();
+        assertThat(events).hasSize(3).startsWith(new RecordingStarted(), new RecordingStopped(4_000, 4 * RATE));
+        assertThat(lastEvent(TranscriptReady.class).text()).isEqualTo("hello");
+        assertThat(microphone.starts).as("one recording, from the first tap on").isEqualTo(1);
+        assertThat(hotkey.recordingSignals).containsExactly(true, false);
+
+        hotkey.press();
+        assertThat(microphone.starts).as("and the next press starts the next dictation").isEqualTo(2);
+    }
+
+    @Test
+    void escapeDuringAHeldSecondPressCancelsAndItsReleaseMeansNothing() {
+        hotkey.press();
+        after(100);
+        hotkey.release();
+        after(150);
+        hotkey.press();
+        after(2_000);
+
+        hotkey.cancel();
+        hotkey.release(); // the key is still coming up
+        runTimers();
+
+        assertThat(microphone.recording).isFalse();
+        assertThat(events).containsExactly(new RecordingStarted(),
+                new DictationDiscarded(Reason.CANCELLED, "cancelled with Escape"));
+        assertThat(transcriptions).isEmpty();
+        assertThat(hotkey.recordingSignals).containsExactly(true, false);
+
+        hotkey.press();
+        assertThat(microphone.starts).isEqualTo(2);
+    }
+
+    @Test
+    void aDeviceLostDuringTheSecondTapEndsTheDictationOnItsReleaseInsteadOfLatchingIt() {
+        microphone.willReturn(millis(900));
+        hotkey.press();
+        after(100);
+        hotkey.release();
+        after(150);
+        hotkey.press();
+        after(50);
+
+        microphone.cutShort(Recorder.CutShort.DEVICE_LOST);
+        after(50);
+        hotkey.release();
+
+        assertThat(events).noneMatch(RecordingLatched.class::isInstance);
+        assertThat(events).contains(new RecordingCutShort(Recorder.CutShort.DEVICE_LOST, true));
+        runTranscription();
+        assertThat(lastEvent(TranscriptReady.class).audioMillis()).isEqualTo(900);
     }
 
     @Test
@@ -821,6 +956,7 @@ class DictationSessionTest {
         private Unready unready = Unready.MISSING;
         private String result = "hello";
         private RuntimeException failure;
+        private Error error;
         private int calls;
         private final List<float[]> samples = new ArrayList<>();
         private final List<TranscriptionEngine.Request> requests = new ArrayList<>();
@@ -840,6 +976,9 @@ class DictationSessionTest {
             calls++;
             this.samples.add(samples);
             requests.add(request);
+            if (error != null) {
+                throw error;
+            }
             if (failure != null) {
                 throw failure;
             }

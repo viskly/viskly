@@ -300,9 +300,15 @@ final class DictationRig implements AutoCloseable {
         final List<String> inserted = new CopyOnWriteArrayList<>();
         final List<String> copied = new CopyOnWriteArrayList<>();
         volatile Result insertResult = Result.PASTED;
+        /** Thrown instead of pasting: an Error out of a listener, for the session to survive. */
+        volatile Error insertError;
 
         @Override
         public Result insert(String text) {
+            Error error = insertError;
+            if (error != null) {
+                throw error;
+            }
             inserted.add(text);
             return insertResult;
         }

@@ -23,7 +23,8 @@ public final class SessionEvents {
      * The recording became hands-free: the shortcut was tapped twice, no key is held any
      * more, and it runs until the shortcut is pressed again, Escape, or the length limit.
      * Always after a {@link RecordingStarted}; the microphone has been collecting since the
-     * first tap.
+     * first tap. Published when the second tap is released, so it is never taken back: a
+     * second press that is held instead is an ordinary recording and ends on its release.
      */
     public record RecordingLatched() {
     }
@@ -78,7 +79,7 @@ public final class SessionEvents {
             CANCELLED,
             /** Below the shortest recording worth giving to the model. */
             TOO_SHORT,
-            /** The model ran and returned no text. */
+            /** The model ran, without an error, and returned no text. */
             NOTHING_HEARD,
             /**
              * The model returned no text and every sample was zero. A real microphone
@@ -88,7 +89,11 @@ public final class SessionEvents {
             SILENT_MICROPHONE,
             /** There was text, and the clean-up removed all of it. */
             NOTHING_LEFT,
-            /** The model threw. */
+            /**
+             * The model could not be run, or something failed between the model and the
+             * listeners. {@code detail} carries the reason. Never used for a model that
+             * ran and returned nothing: that is {@link #NOTHING_HEARD}.
+             */
             ERROR
         }
     }

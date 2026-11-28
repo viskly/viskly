@@ -47,13 +47,17 @@ class TapGestureTest {
     }
 
     @Test
-    void twoTapsInTimeLatchTheRecording() {
+    void twoTapsInTimeLatchTheRecordingOnceTheSecondOneIsReleased() {
         gesture.press();
         after(100);
         gesture.release(true);
         after(150);
 
-        assertThat(gesture.press()).isEqualTo(Action.LATCH);
+        assertThat(gesture.press()).as("not yet: it may turn out to be a hold").isEqualTo(Action.NONE);
+        assertThat(gesture.latched()).isFalse();
+        assertThat(gesture.held()).as("the key is down").isTrue();
+        after(80);
+        assertThat(gesture.release(true)).isEqualTo(Action.LATCH);
         assertThat(gesture.latched()).isTrue();
         assertThat(gesture.held()).isFalse();
     }
@@ -65,22 +69,80 @@ class TapGestureTest {
         gesture.release(true);
         after(TapGesture.DOUBLE_TAP_MILLIS - 100);
 
-        assertThat(gesture.press()).isEqualTo(Action.LATCH);
+        assertThat(gesture.press()).isEqualTo(Action.NONE);
+        after(TapGesture.TAP_MILLIS - 1);
+        assertThat(gesture.release(true)).isEqualTo(Action.LATCH);
     }
 
     @Test
-    void theReleaseOfTheSecondTapDoesNotEndALatchedRecording() {
-        latch();
-        after(80);
-        assertThat(gesture.release(true)).isEqualTo(Action.NONE);
-        assertThat(gesture.latched()).isTrue();
+    void aTapFollowedByAPressThatIsHeldIsAHoldAndItsReleaseFinishes() {
+        // Tap, then press again and keep the key down while speaking: the hand is on the
+        // key, so letting go has to end it. Latched, the microphone stayed open with no
+        // key held until another press or the five minute limit.
+        gesture.press();
+        after(100);
+        gesture.release(true);
+        after(150);
+        gesture.press();
+        after(4_000);
+
+        assertThat(gesture.held()).isTrue();
+        assertThat(gesture.latched()).isFalse();
+        assertThat(gesture.release(true)).isEqualTo(Action.FINISH);
+        assertThat(gesture.latched()).isFalse();
+        assertThat(gesture.press()).as("and the gesture is ready for the next dictation").isEqualTo(Action.START);
+    }
+
+    @Test
+    void aSecondPressHeldForExactlyTheTapLengthIsAHoldNotATap() {
+        gesture.press();
+        after(100);
+        gesture.release(true);
+        after(150);
+        gesture.press();
+        after(TapGesture.TAP_MILLIS);
+
+        assertThat(gesture.release(true)).isEqualTo(Action.FINISH);
+    }
+
+    @Test
+    void theWindowClosingWhileTheSecondPressIsDownChangesNothing() {
+        gesture.press();
+        after(100);
+        gesture.release(true);
+        after(250);
+        gesture.press();
+        after(200); // 450 ms after the first press: the timer for a lone tap fires now
+
+        assertThat(gesture.expire()).isEqualTo(Action.NONE);
+        assertThat(gesture.awaitingSecondTap()).isFalse();
+        assertThat(gesture.release(true)).isEqualTo(Action.LATCH);
+    }
+
+    @Test
+    void aRecordingThatStoppedByItselfIsFinishedByTheReleaseWhateverThePressWas() {
+        // The microphone went away 100 ms into a press: there is nothing left to latch
+        // and no second tap worth waiting for.
+        gesture.press();
+        after(100);
+        gesture.recordingStopped();
+        assertThat(gesture.release(true)).isEqualTo(Action.FINISH);
+
+        gesture.press();
+        after(100);
+        gesture.release(true);
+        after(100);
+        gesture.press();
+        after(50);
+        gesture.recordingStopped();
+        after(50);
+        assertThat(gesture.release(true)).isEqualTo(Action.FINISH);
+        assertThat(gesture.latched()).isFalse();
     }
 
     @Test
     void aLatchedRecordingIsFinishedByTheNextPressAndItsReleaseMeansNothing() {
         latch();
-        after(80);
-        gesture.release(true);
         after(45_000);
 
         assertThat(gesture.press()).isEqualTo(Action.FINISH);
@@ -94,15 +156,20 @@ class TapGestureTest {
 
     @Test
     void aRepeatedPressWhileTheSecondTapIsStillDownDoesNotFinish() {
-        latch();
+        gesture.press();
+        after(100);
+        gesture.release(true);
+        after(120);
+        gesture.press();
+
         assertThat(gesture.press()).isEqualTo(Action.NONE);
-        assertThat(gesture.latched()).isTrue();
+        after(60);
+        assertThat(gesture.release(true)).isEqualTo(Action.LATCH);
     }
 
     @Test
     void aLatchedRecordingOutlastsTheTapWindow() {
         latch();
-        gesture.release(true);
         after(TapGesture.DOUBLE_TAP_MILLIS * 3);
         assertThat(gesture.expire()).isEqualTo(Action.NONE);
         assertThat(gesture.latched()).isTrue();
@@ -185,6 +252,8 @@ class TapGestureTest {
         after(100);
         gesture.release(true);
         after(120);
-        assertThat(gesture.press()).isEqualTo(Action.LATCH);
+        gesture.press();
+        after(80);
+        assertThat(gesture.release(true)).isEqualTo(Action.LATCH);
     }
 }

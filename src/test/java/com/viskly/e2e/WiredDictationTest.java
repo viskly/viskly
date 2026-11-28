@@ -24,12 +24,14 @@ import org.junit.jupiter.api.io.TempDir;
 import com.viskly.asr.ModelLoadException;
 import com.viskly.asr.TranscriptionEngine;
 import com.viskly.asr.TranscriptionEngine.Request;
+import com.viskly.asr.TranscriptionFailed;
 import com.viskly.audio.Recorder;
 import com.viskly.audio.SpeechPadding;
 import com.viskly.history.Dictation;
 import com.viskly.model.InstalledModel;
 import com.viskly.session.SessionEvents.DictationBusy;
 import com.viskly.session.SessionEvents.DictationDiscarded;
+import com.viskly.session.SessionEvents.DictationDiscarded.Reason;
 import com.viskly.session.SessionEvents.MicrophoneUnavailable;
 import com.viskly.session.SessionEvents.ModelMissing;
 import com.viskly.session.SessionEvents.RecordingCutShort;
@@ -49,7 +51,8 @@ import com.viskly.settings.TestSettings;
  * <p>Each scenario looks at the three places a dictation leaves a trace: what the injector
  * was asked to paste or copy, what the history holds, and which events were published.
  * Where a dictation is thrown away the tests ask only that a {@link DictationDiscarded}
- * was published, never for what reason: the wording is the session's to change.
+ * was published and, where it matters, of which kind: never for the wording of the
+ * detail, which is the session's to change.
  */
 class WiredDictationTest {
 
@@ -344,6 +347,7 @@ class WiredDictationTest {
             rig.hotkey.press();
             rig.hotkey.release();
             rig.hotkey.press();
+            rig.hotkey.release(); // the second tap is a tap only once it has come up in time
             long tookMillis = (System.nanoTime() - began) / 1_000_000;
             if (tookMillis < 250) {
                 break; // under the 300 ms of a tap and the 400 ms between two: it latched
@@ -353,7 +357,6 @@ class WiredDictationTest {
             a.heard.clear();
             rig = rig();
         }
-        rig.hotkey.release();
 
         assertThat(rig.events.kinds()).containsExactly(RecordingStarted.class, RecordingLatched.class);
         assertThat(rig.microphone.recording).as("with no key held").isTrue();
@@ -372,6 +375,45 @@ class WiredDictationTest {
         assertThat(rig.injector.inserted).containsExactly("Hands free.");
         assertThat(rig.history.count()).isEqualTo(1);
         assertThat(rig.microphone.starts).as("the last release started nothing").isEqualTo(1);
+    }
+
+    @Test
+    void aTapThenAHeldPressIsAnOrdinaryDictationThatEndsWhenTheKeyComesUp() {
+        // The same retry as above, for the same reason: the tap and the second press have
+        // to fit the session's own clock.
+        for (int attempt = 1; ; attempt++) {
+            rig.settings.handsFreeEnabled(true);
+            rig.microphone.willReturn(seconds(3));
+            a.says("Held after a tap.");
+
+            long began = System.nanoTime();
+            rig.hotkey.press();
+            rig.hotkey.release();
+            rig.hotkey.press();
+            long tookMillis = (System.nanoTime() - began) / 1_000_000;
+            if (tookMillis < 250) {
+                break;
+            }
+            assertThat(attempt).as("the machine is too slow for a double tap").isLessThan(6);
+            rig.close();
+            a.heard.clear();
+            rig = rig();
+        }
+        DictationRig.sleep(450); // held, well past the 300 ms of a tap, while speaking
+        assertThat(rig.microphone.recording).isTrue();
+        assertThat(rig.events.kinds()).as("not hands-free: a hand is on the key")
+                .containsExactly(RecordingStarted.class);
+
+        int outcomes = rig.events.outcomes();
+        rig.hotkey.release();
+        rig.awaitOutcome(outcomes);
+
+        assertThat(rig.microphone.recording).as("letting go ended it").isFalse();
+        assertThat(rig.events.kinds())
+                .containsExactly(RecordingStarted.class, RecordingStopped.class, TranscriptReady.class);
+        assertThat(rig.injector.inserted).containsExactly("Held after a tap.");
+        assertThat(rig.microphone.starts).isEqualTo(1);
+        assertThat(rig.hotkey.recordingSignals).containsExactly(true, false);
     }
 
     // ---------- 10. cut short at the limit ----------
@@ -459,11 +501,59 @@ class WiredDictationTest {
     void aModelThatHeardNothingPastesNothing() {
         a.says("  ");
 
-        rig.dictate(seconds(2));
+        rig.dictate(voiced(2));
 
-        assertThat(rig.events.of(DictationDiscarded.class)).hasSize(1);
+        assertThat(rig.events.of(DictationDiscarded.class)).singleElement()
+                .satisfies(discarded -> assertThat(discarded.reason()).isEqualTo(Reason.NOTHING_HEARD));
         assertThat(rig.injector.inserted).isEmpty();
         assertThat(rig.history.count()).isZero();
+    }
+
+    @Test
+    void aModelThatCouldNotRunIsReportedAsAFailureAndNotAsSilence() {
+        // What whisper.cpp does with the Mac out of memory: back within milliseconds, with
+        // a code. The room being silent or not has nothing to do with it.
+        a.failure = new TranscriptionFailed("whisper_full returned -6");
+
+        rig.dictate(voiced(2));
+        rig.dictate(seconds(2)); // and once with a microphone that gave only zeros
+
+        assertThat(rig.events.of(DictationDiscarded.class)).hasSize(2).allSatisfy(discarded -> {
+            assertThat(discarded.reason()).as("neither \"nothing heard\" nor the microphone's fault")
+                    .isEqualTo(Reason.ERROR);
+            assertThat(discarded.detail()).contains("whisper_full returned -6");
+        });
+        assertThat(rig.injector.inserted).isEmpty();
+        assertThat(rig.history.count()).isZero();
+        assertThat(rig.hotkey.recordingSignals).as("Escape handed back each time")
+                .containsExactly(true, false, true, false);
+
+        a.failure = null;
+        a.says("Memory is back.");
+        rig.dictate(seconds(2));
+        assertThat(rig.injector.inserted).containsExactly("Memory is back.");
+    }
+
+    @Test
+    void anErrorThrownWhileDeliveringStillEndsTheDictationAndTheNextOneWorks() {
+        // An Error out of a listener, as a class that will not load gives: the paste
+        // never happens, and everything that shows a dictation in progress is told.
+        rig.injector.insertError = new NoClassDefFoundError("com/viskly/Gone");
+        a.says("Never pasted.");
+
+        rig.dictate(seconds(2));
+
+        assertThat(rig.events.kinds()).last().isEqualTo(DictationDiscarded.class);
+        assertThat(rig.injector.inserted).isEmpty();
+        assertThat(rig.events.of(DictationDiscarded.class)).singleElement()
+                .satisfies(discarded -> assertThat(discarded.reason()).isEqualTo(Reason.ERROR));
+        assertThat(rig.hotkey.recordingSignals).containsExactly(true, false);
+
+        rig.injector.insertError = null;
+        a.says("Pasted again.");
+        rig.dictate(seconds(2));
+        assertThat(rig.injector.inserted).last().isEqualTo("Pasted again.");
+        assertThat(rig.events.of(DictationBusy.class)).isEmpty();
     }
 
     // ---------- 13. switching models ----------
@@ -552,6 +642,13 @@ class WiredDictationTest {
 
         assertThat(a.closed).isTrue();
         assertThat(System.getProperty("user.home")).as("put back").isNotEqualTo(home.toString());
+    }
+
+    /** A recording with a signal in it; {@code seconds} is digital silence, which is judged differently. */
+    private static float[] voiced(double length) {
+        float[] samples = seconds(length);
+        java.util.Arrays.fill(samples, 0.1f);
+        return samples;
     }
 
     /** A model that says what the test tells it to and remembers what it was given. */

@@ -17,6 +17,13 @@ import java.util.function.LongSupplier;
  * <p>The hands-free gesture takes over only presses that were worth nothing before. A
  * press shorter than {@link #TAP_MILLIS} was already discarded as too short to be speech,
  * so holding to talk behaves exactly as it did.
+ *
+ * <p>Both taps have to be taps. The recording latches when the second press is released,
+ * and only if that release comes within {@link #TAP_MILLIS} of it. A second press that is
+ * held is a hand on the key: its release ends the recording like any other hold. It used
+ * to latch on the way down, so a quick tap followed by holding the key while speaking left
+ * the microphone open after the key came up, until some later press or the length limit,
+ * and the result was pasted into whatever was frontmost by then.
  */
 final class TapGesture {
 
@@ -30,13 +37,16 @@ final class TapGesture {
     static final long DOUBLE_TAP_MILLIS = 400;
 
     enum Action {
-        /** Nothing to do: a duplicate, or the release of a press that already did its work. */
+        /**
+         * Nothing to do: a duplicate, the release of a press that already did its work, or
+         * the second press of what may become a double tap, which its release decides.
+         */
         NONE,
         /** Begin recording. */
         START,
         /** A tap. Keep recording and call {@link #expire()} when the window closes. */
         AWAIT_SECOND_TAP,
-        /** The second tap came in time: the recording now runs without a key held. */
+        /** The second tap came and went in time: the recording now runs without a key held. */
         LATCH,
         /** The recording is over, transcribe it. */
         FINISH,
@@ -46,14 +56,25 @@ final class TapGesture {
         RESTART
     }
 
-    private enum Phase { IDLE, HELD, AWAITING, LATCHED }
+    private enum Phase {
+        IDLE,
+        /** The first press is down. */
+        HELD,
+        /** A tap, and the window for the second press is open. */
+        AWAITING,
+        /** The second press is down, in time. A tap or a hold: not known until it comes up. */
+        SECOND_DOWN,
+        /** No key is held and the recording runs. */
+        LATCHED
+    }
 
     private final LongSupplier clock;
 
     private Phase phase = Phase.IDLE;
+    /** When the first press went down; in SECOND_DOWN, when the second one did. */
     private long pressedAt;
-    /** In LATCHED: the second tap is still down, and its release means nothing. */
-    private boolean latchingPressDown;
+    /** The microphone stopped by itself with the key down; see {@link #recordingStopped()}. */
+    private boolean stopped;
 
     /** @param clock monotonic milliseconds */
     TapGesture(LongSupplier clock) {
@@ -66,13 +87,17 @@ final class TapGesture {
             case IDLE -> {
                 phase = Phase.HELD;
                 pressedAt = now;
+                stopped = false;
                 return Action.START;
             }
             case AWAITING -> {
                 if (now - pressedAt <= DOUBLE_TAP_MILLIS) {
-                    phase = Phase.LATCHED;
-                    latchingPressDown = true;
-                    return Action.LATCH;
+                    // Not a latch yet. Whether this is the second tap or the start of a
+                    // hold shows when the key comes up, and saying "hands-free" now would
+                    // have to be taken back.
+                    phase = Phase.SECOND_DOWN;
+                    pressedAt = now;
+                    return Action.NONE;
                 }
                 // The timer that should have called expire() is late. The decision must
                 // not depend on which of the two got here first.
@@ -81,9 +106,6 @@ final class TapGesture {
                 return Action.RESTART;
             }
             case LATCHED -> {
-                if (latchingPressDown) {
-                    return Action.NONE;
-                }
                 // On the way down, not on the way up: the user has finished speaking and
                 // every millisecond until the release would be recorded for nothing.
                 phase = Phase.IDLE;
@@ -97,18 +119,25 @@ final class TapGesture {
 
     /** @param handsFree whether a tap may start the double-tap gesture; read at the release */
     Action release(boolean handsFree) {
+        boolean tap = handsFree && !stopped && clock.getAsLong() - pressedAt < TAP_MILLIS;
         switch (phase) {
             case HELD -> {
-                if (handsFree && clock.getAsLong() - pressedAt < TAP_MILLIS) {
+                if (tap) {
                     phase = Phase.AWAITING;
                     return Action.AWAIT_SECOND_TAP;
                 }
                 phase = Phase.IDLE;
                 return Action.FINISH;
             }
-            case LATCHED -> {
-                latchingPressDown = false;
-                return Action.NONE;
+            case SECOND_DOWN -> {
+                if (tap) {
+                    phase = Phase.LATCHED;
+                    return Action.LATCH;
+                }
+                // Held, so an ordinary dictation after all. It began with the first tap
+                // and the microphone has been collecting since, so nothing said is lost.
+                phase = Phase.IDLE;
+                return Action.FINISH;
             }
             default -> {
                 return Action.NONE;
@@ -133,12 +162,21 @@ final class TapGesture {
     /** The recording ended some other way: Escape, the length limit, a refused start. */
     void reset() {
         phase = Phase.IDLE;
-        latchingPressDown = false;
+        stopped = false;
     }
 
-    /** The shortcut is down in an ordinary hold; its release will end the recording. */
+    /**
+     * The microphone stopped by itself while the key is down. Whatever this press was
+     * going to be, its release now ends the dictation: a recording that is over can be
+     * neither latched nor left waiting for a second tap.
+     */
+    void recordingStopped() {
+        stopped = true;
+    }
+
+    /** The shortcut is down, in a hold or in what may be the second tap; its release decides. */
     boolean held() {
-        return phase == Phase.HELD;
+        return phase == Phase.HELD || phase == Phase.SECOND_DOWN;
     }
 
     boolean awaitingSecondTap() {

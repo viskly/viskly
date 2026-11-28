@@ -16,6 +16,7 @@ import org.springframework.stereotype.Component;
 
 import com.viskly.asr.SpeechEngine;
 import com.viskly.asr.TranscriptionEngine;
+import com.viskly.asr.TranscriptionFailed;
 import com.viskly.audio.Recorder;
 import com.viskly.audio.SpeechPadding;
 import com.viskly.config.VisklyProperties;
@@ -34,6 +35,12 @@ import com.viskly.text.TextProcessor;
  * <p>What a press or a release of the shortcut means while RECORDING is {@link TapGesture}'s
  * decision: an ordinary hold, or the double tap that leaves the recording running with no
  * key held. This class only carries the decisions out.
+ *
+ * <p>However a dictation ends, two things happen: the hotkey is told the recording is
+ * over, which gives Escape back to the frontmost application, and one terminal event is
+ * published, a {@link SessionEvents.TranscriptReady} or a
+ * {@link SessionEvents.DictationDiscarded}. An {@link Error} on the way is no exception to
+ * that; see {@link #transcribe}.
  *
  * <p>Presses, the tap timer, the microphone reporting that it stopped by itself and the
  * end of a transcription arrive on four different threads. One lock orders them. It is
@@ -248,6 +255,9 @@ public class DictationSession {
                 // of a hands-free recording or a tap to forget, and calling it "too short"
                 // now would flash an error at someone in the middle of a double tap.
                 later.after(gesture.millisUntilExpiry(), this::tapExpired);
+            // Published when the second tap comes up, not when it goes down: until then it
+            // may still turn out to be a hold, and the pill keeps showing a recording,
+            // which is true either way.
             case LATCH -> events.publishEvent(new SessionEvents.RecordingLatched());
             case FINISH -> finish();
             case DISCARD -> discardTap();
@@ -330,7 +340,11 @@ public class DictationSession {
             }
             boolean keyHeld = gesture.held();
             events.publishEvent(new SessionEvents.RecordingCutShort(reason, keyHeld));
-            if (!keyHeld) {
+            if (keyHeld) {
+                // The indicator now says "release the key", so the release has to end it,
+                // also when this press was short enough to be a tap.
+                gesture.recordingStopped();
+            } else {
                 finish();
             }
         }
@@ -381,12 +395,25 @@ public class DictationSession {
         return true;
     }
 
-    /** Never under the lock: this is the slow part, and presses during it must be answered. */
+    /**
+     * Never under the lock: this is the slow part, and presses during it must be answered.
+     *
+     * <p>An {@link Error} is cleaned up after like any other failure and then thrown on.
+     * An OutOfMemoryError in the model call, or a NoClassDefFoundError out of a listener,
+     * used to skip everything but the {@code finally}: the session went back to idle while
+     * the pill stayed on "transcribing" and Escape stayed taken from every application
+     * until it was next pressed. Thrown on, not swallowed: this thread has nothing more to
+     * do, and an Error is not this class's to declare harmless.
+     */
     private void transcribe(long id, float[] samples, int audioMillis) {
         try {
             Object outcome;
             try {
                 outcome = outcome(samples, audioMillis);
+            } catch (TranscriptionFailed e) {
+                // The engine has logged what happened, with the stack trace where there is one.
+                log.error("Transcription failed: {}", e.getMessage());
+                outcome = new SessionEvents.DictationDiscarded(Reason.ERROR, "error: " + e.getMessage());
             } catch (RuntimeException e) {
                 log.error("Transcription failed", e);
                 outcome = new SessionEvents.DictationDiscarded(Reason.ERROR, "error: " + e.getMessage());
@@ -411,6 +438,10 @@ public class DictationSession {
                 events.publishEvent(new SessionEvents.DictationDiscarded(
                         Reason.ERROR, "error: " + e.getMessage()));
             }
+        } catch (Error e) {
+            log.error("A dictation ended with an Error", e);
+            endAfter(id, e);
+            throw e;
         } finally {
             // Only now, after the listeners have delivered the text: set earlier, a new
             // recording could start while the previous transcript is still being pasted.
@@ -425,6 +456,28 @@ public class DictationSession {
         }
     }
 
+    /**
+     * The end of a dictation that an {@link Error} cut off, wherever it struck: Escape is
+     * handed back and the listeners are told it is over. Nothing when the user had already
+     * cancelled it, since they were told then.
+     */
+    private void endAfter(long id, Error error) {
+        synchronized (lock) {
+            if (awaited != id) {
+                return;
+            }
+            state = State.DELIVERING;
+            hotkey.recordingInProgress(false);
+        }
+        try {
+            events.publishEvent(new SessionEvents.DictationDiscarded(Reason.ERROR, "error: " + error));
+        } catch (RuntimeException | Error again) {
+            // The same listener, most likely, failing the same way. Those before it in
+            // line have been told; there is nobody left to try.
+            log.error("Could not announce the end of the dictation", again);
+        }
+    }
+
     /** What the dictation came to: a {@link SessionEvents.TranscriptReady} or the reason there is none. */
     private Object outcome(float[] samples, int audioMillis) {
         long started = System.nanoTime();
@@ -436,6 +489,8 @@ public class DictationSession {
                 new TranscriptionEngine.Request(language, text.hint()));
         int asrMillis = (int) ((System.nanoTime() - started) / 1_000_000);
         if (raw.isBlank()) {
+            // The model ran and wrote nothing. A model that could not run does not come
+            // back here at all: the engine throws TranscriptionFailed for that.
             // Told apart only here, after the fact, so that a recording of nothing
             // but zeros is still given to the model exactly as it always was.
             return silent(samples)
