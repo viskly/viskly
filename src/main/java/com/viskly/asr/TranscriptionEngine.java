@@ -15,6 +15,10 @@ public interface TranscriptionEngine extends AutoCloseable {
     /**
      * @param samples mono PCM at 16 kHz, normalised to [-1, 1]
      * @return the recognised text, trimmed; empty string when nothing was recognised
+     * @throws TranscriptionFailed when the model could not be run at all. Never an empty
+     *                             string for that: the caller has to be able to tell a
+     *                             failure from silence. Nothing else is thrown, a
+     *                             {@link LinkageError} from the native side included.
      */
     String transcribe(float[] samples, Request request);
 

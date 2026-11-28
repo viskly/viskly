@@ -28,24 +28,36 @@ final class AudioChunker {
     /** Long enough to tell a pause from the gap inside a consonant, short enough to find one. */
     private static final int WINDOW_MILLIS = 100;
     private static final int STEP_MILLIS = 20;
+    /**
+     * No last piece shorter than this. A recording a few hundredths of a second over the
+     * limit used to leave exactly that as a piece of its own, and a model handed forty
+     * milliseconds of audio either fails or invents a word for it.
+     */
+    static final int MIN_TAIL_MILLIS = 1_000;
 
     private AudioChunker() {
     }
 
     /**
-     * @param maxSeconds    no piece is longer than this
+     * @param maxSeconds    no piece is longer than this, except the last, which may be
+     *                      longer by up to {@link #MIN_TAIL_MILLIS}
      * @param searchSeconds how far back from that limit a pause is looked for, so pieces
      *                      are between {@code maxSeconds - searchSeconds} and
      *                      {@code maxSeconds} long, except the last
      * @return the pieces in order, covering every sample exactly once; one piece when the
-     *         recording is short enough as it is
+     *         recording is short enough as it is. The last piece is longer than
+     *         {@link #MIN_TAIL_MILLIS} whenever there is more than one.
      */
     static List<Chunk> split(float[] samples, int sampleRate, int maxSeconds, int searchSeconds) {
         int max = maxSeconds * sampleRate;
         int search = Math.min(searchSeconds, maxSeconds - 1) * sampleRate;
+        int minTail = (int) ((long) sampleRate * MIN_TAIL_MILLIS / 1000);
         List<Chunk> chunks = new ArrayList<>();
         int from = 0;
-        while (samples.length - from > max) {
+        // A cut is made only while more than the limit plus a tail is left. Every cut
+        // takes at most the limit, so what remains after it is always longer than the
+        // tail; a remainder that is over the limit by less than that stays in one piece.
+        while (samples.length - from > max + minTail) {
             int cut = quietestPoint(samples, from + max - search, from + max, sampleRate);
             chunks.add(new Chunk(from, cut));
             from = cut;

@@ -146,30 +146,70 @@ public final class SherpaOnnxEngine implements TranscriptionEngine {
         synchronized (lock) {
             OfflineRecognizer recognizer = this.recognizer;
             if (recognizer == null) {
-                return ""; // closed while this call waited for the lock
+                // Closed while this call waited for the lock. Not silence: nothing listened.
+                throw new TranscriptionFailed("the model was unloaded before it could transcribe");
             }
+            return decodeAll(name, audio, chunks, piece -> decode(recognizer, piece));
+        }
+    }
+
+    /** One piece of audio to its text. The seam that lets the loop below run without a model. */
+    @FunctionalInterface
+    interface Decoder {
+        String decode(float[] piece) throws Exception;
+    }
+
+    /**
+     * Decodes the pieces in order and joins what they say.
+     *
+     * <p>A piece that fails is left out and the rest is delivered: of a five minute
+     * recording, one bad piece is twenty seconds, and throwing the other four and a half
+     * minutes away with it would be the worse loss. It is said in the log, since the text
+     * then has a gap nobody was told about. Only when every piece failed is the dictation
+     * a failure, and it is reported as one and not as silence.
+     *
+     * <p>A {@link LinkageError} ends it at the first piece: a runtime that does not link
+     * will not link for the next one either.
+     */
+    static String decodeAll(String name, float[] audio, List<AudioChunker.Chunk> chunks, Decoder decoder) {
+        StringBuilder text = new StringBuilder();
+        int failed = 0;
+        Exception last = null;
+        for (int i = 0; i < chunks.size(); i++) {
+            AudioChunker.Chunk chunk = chunks.get(i);
+            float[] piece = chunks.size() == 1
+                    ? audio
+                    : java.util.Arrays.copyOfRange(audio, chunk.from(), chunk.to());
+            String part;
             try {
-                StringBuilder text = new StringBuilder();
-                for (AudioChunker.Chunk chunk : chunks) {
-                    float[] piece = chunks.size() == 1
-                            ? audio
-                            : java.util.Arrays.copyOfRange(audio, chunk.from(), chunk.to());
-                    String part = decode(recognizer, piece);
-                    if (!part.isEmpty()) {
-                        if (!text.isEmpty()) {
-                            text.append(' ');
-                        }
-                        text.append(part);
-                    }
-                }
-                return text.toString();
-            } catch (Exception | LinkageError e) {
+                part = decoder.decode(piece);
+            } catch (LinkageError e) {
+                log.error("{} failed on {} samples", name, audio.length, e);
+                throw new TranscriptionFailed(name + " failed: " + e, e);
+            } catch (Exception e) {
                 // The native side reports its failures as Java exceptions, a checked one
-                // included. A dictation is lost; the application must not be.
-                log.error("{} failed on {} samples", name, samples.length, e);
-                return "";
+                // included. A dictation is lost at worst; the application must not be.
+                failed++;
+                last = e;
+                log.warn("{} failed on piece {} of {} ({} samples), leaving it out",
+                        name, i + 1, chunks.size(), piece.length, e);
+                continue;
+            }
+            if (part != null && !part.isEmpty()) {
+                if (!text.isEmpty()) {
+                    text.append(' ');
+                }
+                text.append(part);
             }
         }
+        if (failed == chunks.size() && failed > 0) {
+            log.error("{} failed on {} samples", name, audio.length);
+            throw new TranscriptionFailed(name + " failed: " + last, last);
+        }
+        if (failed > 0) {
+            log.warn("{} delivered a transcript with {} of {} pieces missing", name, failed, chunks.size());
+        }
+        return text.toString();
     }
 
     private static String decode(OfflineRecognizer recognizer, float[] samples) {

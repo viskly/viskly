@@ -10,6 +10,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
+import io.github.givimad.whisperjni.WhisperContext;
+import io.github.givimad.whisperjni.WhisperFullParams;
+import io.github.givimad.whisperjni.WhisperJNI;
+
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -60,6 +64,97 @@ class WhisperCppEngineTest {
         assertThat(WhisperCppEngine.trimmedAudioContext(WhisperCppEngine.SHORT_SAMPLES, PADDING)).isEqualTo(196);
         assertThat(WhisperCppEngine.trimmedAudioContext(5 * 16_000, PADDING)).isEqualTo(348);
         assertThat(WhisperCppEngine.MIN_AUDIO_CONTEXT % 4).isZero();
+    }
+
+    // ---------- a failure is not silence ----------
+
+    /** whisper-jni with the native calls replaced: what whisper_full answers is the test's to say. */
+    private static final class ScriptedWhisper extends WhisperJNI {
+        int result;
+        Error error;
+        String segment = " Dzień dobry. ";
+
+        @Override
+        public int full(WhisperContext context, WhisperFullParams params, float[] samples, int numSamples) {
+            if (error != null) {
+                throw error;
+            }
+            return result;
+        }
+
+        @Override
+        public int fullNSegments(WhisperContext context) {
+            return 1;
+        }
+
+        @Override
+        public String fullGetSegmentText(WhisperContext context, int index) {
+            return segment;
+        }
+
+        @Override
+        public void free(WhisperContext context) {
+        }
+    }
+
+    private static WhisperCppEngine over(ScriptedWhisper whisper) {
+        return WhisperCppEngine.over(TestSettings.props(Path.of("model.bin")), whisper,
+                new WhisperContext(whisper, 1) { });
+    }
+
+    private static final TranscriptionEngine.Request REQUEST = new TranscriptionEngine.Request("pl", "");
+
+    @Test
+    void aCallThatSucceedsReturnsItsTextAndAnEmptyOneIsStillJustEmpty() {
+        ScriptedWhisper whisper = new ScriptedWhisper();
+        WhisperCppEngine engine = over(whisper);
+
+        assertThat(engine.transcribe(new float[16_000], REQUEST)).isEqualTo("Dzień dobry.");
+
+        whisper.segment = "  ";
+        assertThat(engine.transcribe(new float[16_000], REQUEST)).as("heard nothing: not an error").isEmpty();
+    }
+
+    @Test
+    void aNonZeroResultIsAFailureAndNotAnEmptyTranscript() {
+        // -6 within milliseconds is what every call returned while the Mac was out of
+        // memory and Metal refused the work. It came back as "", and the pill said
+        // "Nothing heard" to someone who had just spoken a sentence.
+        ScriptedWhisper whisper = new ScriptedWhisper();
+        whisper.result = -6;
+        WhisperCppEngine engine = over(whisper);
+
+        assertThatThrownBy(() -> engine.transcribe(new float[16_000], REQUEST))
+                .isInstanceOf(TranscriptionFailed.class)
+                .hasMessageContaining("whisper_full returned -6")
+                .hasMessageContaining("short of memory");
+
+        whisper.result = -3;
+        assertThatThrownBy(() -> engine.transcribe(new float[16_000], REQUEST))
+                .isInstanceOf(TranscriptionFailed.class)
+                .hasMessage("whisper_full returned -3");
+    }
+
+    @Test
+    void aNativeErrorIsAFailureWithItsCauseAndNeverEscapesAsAnError() {
+        ScriptedWhisper whisper = new ScriptedWhisper();
+        whisper.error = new UnsatisfiedLinkError("whisper_full");
+        WhisperCppEngine engine = over(whisper);
+
+        assertThatThrownBy(() -> engine.transcribe(new float[16_000], REQUEST))
+                .isInstanceOf(TranscriptionFailed.class)
+                .hasCause(whisper.error);
+    }
+
+    @Test
+    void anEngineThatWasClosedSaysSoRatherThanReturningNothing() {
+        WhisperCppEngine engine = over(new ScriptedWhisper());
+        engine.close();
+
+        assertThat(engine.isReady()).isFalse();
+        assertThatThrownBy(() -> engine.transcribe(new float[16_000], REQUEST))
+                .isInstanceOf(TranscriptionFailed.class);
+        assertThat(engine.transcribe(new float[0], REQUEST)).as("nothing to transcribe is not a failure").isEmpty();
     }
 
     @Test

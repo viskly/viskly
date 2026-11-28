@@ -17,6 +17,7 @@ class AudioChunkerTest {
     private static final int RATE = 16_000;
     private static final int MAX = 20;
     private static final int SEARCH = 5;
+    private static final int TAIL = RATE * AudioChunker.MIN_TAIL_MILLIS / 1000;
 
     /** Noise standing in for speech, with silence wherever {@code pauses} says, in seconds. */
     private static float[] speech(double seconds, double[]... pauses) {
@@ -88,14 +89,48 @@ class AudioChunkerTest {
             List<Chunk> chunks = AudioChunker.split(samples, RATE, MAX, SEARCH);
 
             assertCoversEverythingOnce(chunks, samples.length);
-            for (Chunk chunk : chunks) {
-                assertThat(chunk.length()).as("a piece of %s s", seconds).isLessThanOrEqualTo(MAX * RATE);
-            }
             for (Chunk chunk : chunks.subList(0, chunks.size() - 1)) {
                 assertThat(chunk.length()).as("a piece of %s s", seconds)
-                        .isGreaterThanOrEqualTo((MAX - SEARCH) * RATE);
+                        .isBetween((MAX - SEARCH) * RATE, MAX * RATE);
+            }
+            // The last one may run over by what would otherwise be a tail too short to decode.
+            assertThat(chunks.getLast().length()).as("the last piece of %s s", seconds)
+                    .isLessThanOrEqualTo(MAX * RATE + TAIL);
+            if (chunks.size() > 1) {
+                assertThat(chunks.getLast().length()).as("the last piece of %s s", seconds).isGreaterThan(TAIL);
             }
         }
+    }
+
+    @Test
+    void aRecordingJustOverTheLimitDoesNotLeaveATailTooShortToDecode() {
+        // 20.04 s with its quietest point right at the limit used to come apart as 20 s
+        // and 40 ms: a piece no model can do anything with but fail or invent a word.
+        for (double seconds : new double[] {20.001, 20.04, 20.5, 21.0}) {
+            float[] samples = speech(seconds, new double[] {19.9, 20.0});
+
+            assertThat(AudioChunker.split(samples, RATE, MAX, SEARCH)).as("%s s", seconds)
+                    .containsExactly(new Chunk(0, samples.length));
+        }
+    }
+
+    @Test
+    void theLastPieceOfALongRecordingIsNeverShorterThanTheTail() {
+        // Pauses placed so that a cut at each of them leaves 40 ms at the very end.
+        float[] samples = speech(40.04, new double[] {19.95, 20.0}, new double[] {39.95, 40.0});
+
+        List<Chunk> chunks = AudioChunker.split(samples, RATE, MAX, SEARCH);
+
+        assertCoversEverythingOnce(chunks, samples.length);
+        assertThat(chunks).hasSize(2);
+        assertThat(chunks.getLast().length()).isGreaterThan(TAIL).isLessThanOrEqualTo(MAX * RATE + TAIL);
+
+        // And one just past that still comes apart, with a tail worth decoding.
+        float[] longer = speech(41.5, new double[] {19.95, 20.0}, new double[] {39.95, 40.0});
+        List<Chunk> more = AudioChunker.split(longer, RATE, MAX, SEARCH);
+        assertCoversEverythingOnce(more, longer.length);
+        assertThat(more).hasSize(3);
+        assertThat(more.getLast().length()).isGreaterThan(TAIL);
     }
 
     @Test

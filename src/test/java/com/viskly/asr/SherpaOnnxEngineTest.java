@@ -8,6 +8,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -40,6 +42,80 @@ class SherpaOnnxEngineTest {
 
         assertThat(SherpaOnnxEngine.normalised(ordinary)).isSameAs(ordinary);
         assertThat(SherpaOnnxEngine.normalised(silence)).isSameAs(silence);
+    }
+
+    // ---------- pieces that fail ----------
+
+    private static final float[] MINUTE = new float[60 * 16_000];
+    private static final List<AudioChunker.Chunk> THREE = List.of(
+            new AudioChunker.Chunk(0, 320_000), new AudioChunker.Chunk(320_000, 640_000),
+            new AudioChunker.Chunk(640_000, 960_000));
+
+    @Test
+    void thePiecesAreJoinedInOrderWithEmptyOnesLeftOut() {
+        List<Integer> lengths = new ArrayList<>();
+        String[] says = {"one", "", "three"};
+
+        String text = SherpaOnnxEngine.decodeAll("Parakeet", MINUTE, THREE, piece -> {
+            lengths.add(piece.length);
+            return says[lengths.size() - 1];
+        });
+
+        assertThat(text).isEqualTo("one three");
+        assertThat(lengths).containsExactly(320_000, 320_000, 320_000);
+    }
+
+    @Test
+    void onePieceThatFailsIsLeftOutAndTheRestIsDelivered() {
+        // The try used to be around the whole loop: twenty bad seconds cost five minutes.
+        int[] calls = {0};
+
+        String text = SherpaOnnxEngine.decodeAll("Parakeet", MINUTE, THREE, piece -> {
+            if (++calls[0] == 2) {
+                throw new Exception("onnxruntime: invalid input");
+            }
+            return "piece " + calls[0];
+        });
+
+        assertThat(text).isEqualTo("piece 1 piece 3");
+    }
+
+    @Test
+    void whenEveryPieceFailsItIsAFailureAndNotSilence() {
+        assertThatThrownBy(() -> SherpaOnnxEngine.decodeAll("Parakeet", MINUTE, THREE, piece -> {
+            throw new IllegalStateException("onnxruntime: out of memory");
+        })).isInstanceOf(TranscriptionFailed.class)
+                .hasMessageContaining("Parakeet failed")
+                .hasMessageContaining("out of memory")
+                .hasCauseInstanceOf(IllegalStateException.class);
+
+        float[] brief = new float[16_000];
+        assertThatThrownBy(() -> SherpaOnnxEngine.decodeAll("Moonshine", brief,
+                List.of(new AudioChunker.Chunk(0, brief.length)), piece -> {
+                    throw new Exception("decode failed");
+                })).as("the usual case: one piece, and it failed").isInstanceOf(TranscriptionFailed.class);
+    }
+
+    @Test
+    void aRuntimeThatDoesNotLinkFailsAtOnceAndNeverEscapesAsAnError() {
+        int[] calls = {0};
+
+        assertThatThrownBy(() -> SherpaOnnxEngine.decodeAll("Parakeet", MINUTE, THREE, piece -> {
+            calls[0]++;
+            throw new UnsatisfiedLinkError("no sherpa-onnx-jni");
+        })).isInstanceOf(TranscriptionFailed.class).hasCauseInstanceOf(UnsatisfiedLinkError.class);
+
+        assertThat(calls[0]).as("it would not link for the next piece either").isEqualTo(1);
+    }
+
+    @Test
+    void aRecordingInOnePieceIsHandedOverAsItIsAndNotCopied() {
+        float[] audio = new float[32_000];
+
+        SherpaOnnxEngine.decodeAll("Parakeet", audio, List.of(new AudioChunker.Chunk(0, audio.length)), piece -> {
+            assertThat(piece).isSameAs(audio);
+            return "";
+        });
     }
 
     @Test

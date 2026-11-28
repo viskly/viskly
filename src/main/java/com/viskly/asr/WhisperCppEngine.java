@@ -127,6 +127,11 @@ public final class WhisperCppEngine implements TranscriptionEngine {
         }
     }
 
+    /** For tests: an engine over a whisper-jni that is not the native one. */
+    static WhisperCppEngine over(VisklyProperties props, WhisperJNI whisper, WhisperContext context) {
+        return new WhisperCppEngine(props, whisper, context);
+    }
+
     /** Remembers the last line of whisper.cpp's log that reads like a refusal. */
     private static final class LastComplaint {
         private String line = "";
@@ -178,29 +183,33 @@ public final class WhisperCppEngine implements TranscriptionEngine {
         synchronized (lock) {
             WhisperContext context = this.context;
             if (context == null) {
-                return ""; // closed while this call waited for the lock
+                // Closed while this call waited for the lock. Not silence: nothing listened.
+                throw new TranscriptionFailed("the model was unloaded before it could transcribe");
             }
+            int result;
             try {
-                int result = whisper.full(context, params, samples, samples.length);
-                if (result != 0) {
-                    // An error, not a warning: the dictation is lost, and the session can
-                    // only say that the model returned no text. whisper.cpp explains itself
-                    // in its own log, which is off unless verbose-model-log is set, so what
-                    // the code is known to mean is said here.
-                    log.error("whisper.cpp could not transcribe {} samples: whisper_full returned {}{}",
-                            samples.length, result, meaning(result));
-                    return "";
+                result = whisper.full(context, params, samples, samples.length);
+                if (result == 0) {
+                    StringBuilder text = new StringBuilder();
+                    int segments = whisper.fullNSegments(context);
+                    for (int i = 0; i < segments; i++) {
+                        text.append(whisper.fullGetSegmentText(context, i));
+                    }
+                    return text.toString().trim();
                 }
-                StringBuilder text = new StringBuilder();
-                int segments = whisper.fullNSegments(context);
-                for (int i = 0; i < segments; i++) {
-                    text.append(whisper.fullGetSegmentText(context, i));
-                }
-                return text.toString().trim();
             } catch (RuntimeException | LinkageError e) {
+                // LinkageError as well: an Error from the native side must cost one
+                // dictation, never the thread it happened on.
                 log.error("whisper.cpp failed on {} samples", samples.length, e);
-                return "";
+                throw new TranscriptionFailed("whisper.cpp failed: " + e, e);
             }
+            // An error, not a warning: the dictation is lost. whisper.cpp explains itself
+            // in its own log, which is off unless verbose-model-log is set, so what the
+            // code is known to mean is said here, and handed on: returning an empty text
+            // for this told the user "Nothing heard" about a sentence the model never ran on.
+            log.error("whisper.cpp could not transcribe {} samples: whisper_full returned {}{}",
+                    samples.length, result, meaning(result));
+            throw new TranscriptionFailed("whisper_full returned " + result + meaning(result));
         }
     }
 

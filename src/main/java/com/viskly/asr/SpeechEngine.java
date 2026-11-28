@@ -219,12 +219,34 @@ public class SpeechEngine implements InitializingBean, DisposableBean {
         return Optional.ofNullable(failure);
     }
 
-    /** @return the recognised text; empty when nothing was recognised or no model is loaded */
+    /**
+     * @return the recognised text; empty when the model ran and recognised nothing
+     * @throws TranscriptionFailed when the model could not be run, or there is none. The
+     *                             second happens to a dictation recorded during a switch
+     *                             that then failed with the previous model already freed:
+     *                             the key recorded in good faith, and "Nothing heard"
+     *                             would put the blame on the speaker.
+     */
     public String transcribe(float[] samples, TranscriptionEngine.Request request) {
         lock.readLock().lock();
         try {
             TranscriptionEngine current = engine;
-            return current == null ? "" : current.transcribe(samples, request);
+            if (current == null) {
+                throw new TranscriptionFailed(failure == null
+                        ? "no speech model is loaded"
+                        : "no speech model is loaded: " + failure.reason());
+            }
+            try {
+                return current.transcribe(samples, request);
+            } catch (TranscriptionFailed e) {
+                throw e;
+            } catch (RuntimeException | LinkageError e) {
+                // The engines turn these into TranscriptionFailed themselves. This is for
+                // the one that does not: an Error out of a native call must not be what
+                // ends the thread a dictation runs on.
+                log.error("The speech runtime failed on {} samples", samples.length, e);
+                throw new TranscriptionFailed("the speech runtime failed: " + e, e);
+            }
         } finally {
             lock.readLock().unlock();
         }
@@ -318,12 +340,17 @@ public class SpeechEngine implements InitializingBean, DisposableBean {
     }
 
     private TranscriptionEngine load(InstalledModel model) throws ModelLoadException {
+        // The store refuses to delete what is being read here: a model of several files
+        // deleted half way through its load fails in a way nobody could explain.
+        store.loading(model);
         try {
             return loader.load(model);
         } catch (RuntimeException | LinkageError e) {
             // The engines catch these themselves. This is for the one that does not: a
             // model failing to load must never be what stops the application starting.
             throw new ModelLoadException("The speech runtime could not start: " + e, e);
+        } finally {
+            store.loading(null);
         }
     }
 

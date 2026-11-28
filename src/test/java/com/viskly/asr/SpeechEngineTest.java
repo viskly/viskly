@@ -4,6 +4,7 @@
 package com.viskly.asr;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -60,7 +61,7 @@ class SpeechEngineTest {
         return new Fake(model.name());
     }
 
-    private final class Fake implements TranscriptionEngine {
+    private class Fake implements TranscriptionEngine {
         private final String name;
         private boolean closed;
 
@@ -103,8 +104,71 @@ class SpeechEngineTest {
         assertThat(engine.isReady()).isFalse();
         assertThat(engine.activeModel()).isEmpty();
         assertThat(engine.lastFailure()).isEmpty();
-        assertThat(engine.transcribe(AUDIO, REQUEST)).isEmpty();
+        assertThatThrownBy(() -> engine.transcribe(AUDIO, REQUEST)).as("no model is not the same as silence")
+                .isInstanceOf(TranscriptionFailed.class).hasMessage("no speech model is loaded");
         assertThat(events).isEmpty();
+    }
+
+    @Test
+    void aDictationRecordedDuringASwitchThatLeavesNoModelFailsWithTheReasonInsteadOfHearingNothing()
+            throws IOException {
+        // Two large models: the working one is freed first. The new one will not load and
+        // neither will the old one again. The key recorded all the while, in good faith.
+        InstalledModel a = model("a", 1100);
+        InstalledModel b = model("b", 1300);
+        engine.switchTo(a);
+        broken.add("a");
+        broken.add("b");
+
+        assertThat(engine.switchTo(b)).isFalse();
+
+        assertThat(engine.isReady()).isFalse();
+        assertThatThrownBy(() -> engine.transcribe(AUDIO, REQUEST))
+                .isInstanceOf(TranscriptionFailed.class)
+                .hasMessage("no speech model is loaded: b is damaged.");
+    }
+
+    @Test
+    void whateverAnEngineThrowsComesOutAsAFailedTranscriptionAndNeverAsAnError() throws IOException {
+        InstalledModel a = model("a", 100);
+        Throwable[] thrown = {new UnsatisfiedLinkError("whisper_full")};
+        SpeechEngine fragile = new SpeechEngine(store, model -> new Fake(model.name()) {
+            @Override
+            public String transcribe(float[] samples, Request request) {
+                if (thrown[0] instanceof Error error) {
+                    throw error;
+                }
+                throw (RuntimeException) thrown[0];
+            }
+        });
+        fragile.switchTo(a);
+
+        assertThatThrownBy(() -> fragile.transcribe(AUDIO, REQUEST))
+                .isInstanceOf(TranscriptionFailed.class).hasCause(thrown[0]);
+
+        thrown[0] = new TranscriptionFailed("whisper_full returned -6");
+        assertThatThrownBy(() -> fragile.transcribe(AUDIO, REQUEST)).as("the engine's own reason, not wrapped")
+                .isSameAs(thrown[0]);
+
+        // And the lock was given back each time: a switch still goes through.
+        assertThat(fragile.switchTo(model("b", 100))).isTrue();
+    }
+
+    @Test
+    void theStoreIsToldWhatIsBeingLoadedSoItCannotBeDeletedMeanwhile() throws IOException {
+        InstalledModel a = model("a", 100);
+        List<Boolean> deletable = new ArrayList<>();
+        SpeechEngine watching = new SpeechEngine(store, model -> {
+            deletable.add(store.delete(model));
+            return new Fake(model.name());
+        });
+
+        assertThat(watching.switchTo(a)).isTrue();
+
+        assertThat(deletable).containsExactly(false);
+        assertThat(a.location()).exists();
+        watching.destroy();
+        assertThat(store.delete(a)).as("once nothing holds it").isTrue();
     }
 
     @Test
@@ -280,7 +344,14 @@ class SpeechEngineTest {
         assertThat(loading.await(5, TimeUnit.SECONDS)).isTrue();
         assertThat(slow.isSwitching()).isTrue();
         assertThat(slow.isReady()).as("the key still records").isTrue();
-        CompletableFuture<String> heard = CompletableFuture.supplyAsync(() -> slow.transcribe(AUDIO, REQUEST));
+        CountDownLatch asking = new CountDownLatch(1);
+        CompletableFuture<String> heard = CompletableFuture.supplyAsync(() -> {
+            asking.countDown();
+            return slow.transcribe(AUDIO, REQUEST);
+        });
+        // Not done proves nothing about a task that has not begun: first it is seen to
+        // be running, then given the time to get through if nothing held it back.
+        assertThat(asking.await(5, TimeUnit.SECONDS)).isTrue();
         Thread.sleep(100);
         assertThat(heard).as("held back until the switch is over").isNotDone();
 
@@ -347,8 +418,16 @@ class SpeechEngineTest {
         held.engine.afterPropertiesSet();
         assertThat(held.loading.await(5, TimeUnit.SECONDS)).isTrue();
 
-        CompletableFuture<Boolean> switched = CompletableFuture.supplyAsync(() -> held.engine.switchTo(b));
+        CountDownLatch asking = new CountDownLatch(1);
+        CompletableFuture<Boolean> switched = CompletableFuture.supplyAsync(() -> {
+            asking.countDown();
+            return held.engine.switchTo(b);
+        });
+        // Seen to have begun, then given a moment in which it would finish if the startup
+        // load did not hold it back.
+        assertThat(asking.await(5, TimeUnit.SECONDS)).isTrue();
         Thread.sleep(50);
+        assertThat(switched).as("waiting for the startup load").isNotDone();
         assertThat(held.engine.isReady()).as("still the startup load").isFalse();
         held.finish.countDown();
 
@@ -365,7 +444,12 @@ class SpeechEngineTest {
         held.engine.afterPropertiesSet();
         assertThat(held.loading.await(5, TimeUnit.SECONDS)).isTrue();
 
-        CompletableFuture<Void> quit = CompletableFuture.runAsync(held.engine::destroy);
+        CountDownLatch quitting = new CountDownLatch(1);
+        CompletableFuture<Void> quit = CompletableFuture.runAsync(() -> {
+            quitting.countDown();
+            held.engine.destroy();
+        });
+        assertThat(quitting.await(5, TimeUnit.SECONDS)).as("the quit is under way").isTrue();
         Thread.sleep(100);
         assertThat(quit).as("the model is not freed under the call that is loading it").isNotDone();
 
