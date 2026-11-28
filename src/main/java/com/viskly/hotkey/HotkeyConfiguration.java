@@ -26,7 +26,7 @@ public class HotkeyConfiguration {
             ModifierKey key = ModifierKey.valueOf(props.hotkey().key());
             return new MacModifierMonitor(key);
         }
-        log.warn("No shortcut adapter for {} yet — falling back to console mode", os);
+        log.warn("No shortcut adapter for {} yet: falling back to console mode", os);
         return new ConsoleHotkeyListener();
     }
 }

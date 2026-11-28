@@ -74,7 +74,7 @@ is English only.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `viskly.hotkey.key` | `RIGHT_COMMAND` | also `LEFT_COMMAND`, `RIGHT_OPTION`, `LEFT_OPTION`, `RIGHT_CONTROL`, `FN` |
+| `viskly.hotkey.key` | `RIGHT_COMMAND` | also `LEFT_COMMAND`, `RIGHT_OPTION`, `LEFT_OPTION`, `RIGHT_CONTROL`, `LEFT_CONTROL`, `RIGHT_SHIFT`, `LEFT_SHIFT`, `FN` |
 | `viskly.model-path` | `~/.viskly/models/ggml-large-v3-turbo-q5_0.bin` | the default model file; its folder is where every model is kept |
 | `viskly.language` | `pl` | ISO-639-1 code |
 | `viskly.threads` | `0` | `0` = half the cores |

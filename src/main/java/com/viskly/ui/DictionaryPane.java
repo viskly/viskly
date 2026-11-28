@@ -51,7 +51,9 @@ final class DictionaryPane {
 
         Column column = new Column();
         column.row(new Hint("Teaches the model your names and jargon, and fixes what it keeps "
-                + "getting wrong. Kept in ~/.viskly/dictionary.tsv, on this machine only."), 0);
+                + "getting wrong. Short words and acronyms are only suggested to the model; "
+                + "a Heard as rule forces the replacement. Kept in ~/.viskly/dictionary.tsv, "
+                + "on this machine only."), 0);
         column.row(form(), 16);
         column.row(count, 22);
         column.row(list, 10);

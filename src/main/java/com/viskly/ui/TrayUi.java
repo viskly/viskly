@@ -21,10 +21,16 @@ import java.awt.image.BaseMultiResolutionImage;
 import java.awt.image.BufferedImage;
 import java.awt.image.MultiResolutionImage;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
+import java.util.function.LongSupplier;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.context.event.EventListener;
@@ -74,7 +80,17 @@ public class TrayUi implements SmartLifecycle {
     /** Long enough to catch the eye, short enough not to look like a new state. */
     private static final int BLINK_MILLIS = 700;
     /** A dead microphone and an impatient thumb should not fill Notification Centre. */
-    private static final long SAME_NOTICE_NANOS = 10_000_000_000L;
+    static final long SAME_NOTICE_NANOS = 10_000_000_000L;
+    /**
+     * How long quitting may take before the process is ended regardless. Closing waits for
+     * a transcription or a model load that is in flight, which is right for the second or
+     * two they usually have left and wrong for the minute a long recording can take: by
+     * then the icon has gone and there is nothing left to quit from.
+     */
+    static final long QUIT_PATIENCE_MILLIS = 5_000;
+
+    /** The things said by notification that a press can run into again and again. */
+    private enum Notice { MICROPHONE, MODEL_MISSING, MODEL_LOADING, MODEL_FAILED }
 
     /** Menu bar height, in points. */
     private static final int SIZE = 22;
@@ -106,17 +122,35 @@ public class TrayUi implements SmartLifecycle {
     private volatile Color state = IDLE;
     /** One timer, reused: a blink that is interrupted restarts it instead of adding another. */
     private javax.swing.Timer blink;
-    private long microphoneNoticeAt = System.nanoTime() - SAME_NOTICE_NANOS;
+    /** The recording in progress is hands-free, so the menu says how it ends. */
+    private volatile boolean handsFree;
+    private final LongSupplier nanos;
+    /** Where a notice goes: the menu bar item, except in tests, which have none. */
+    private final BiConsumer<String, String> notices;
+    /** When each kind of notice was last shown. Guarded by itself. */
+    private final Map<Object, Long> noticed = new HashMap<>();
+    private final AtomicBoolean quitting = new AtomicBoolean();
 
+    // Marked because of the second constructor, which tests use; see Settings.
+    @Autowired
     public TrayUi(ConfigurableApplicationContext context, Settings settings,
                   VisklyProperties props, SettingsWindow window, LastDictation last,
                   Health health) {
+        this(context, settings, props, window, last, health, System::nanoTime, null);
+    }
+
+    /** For tests: a clock that can be moved, and the notices caught instead of displayed. */
+    TrayUi(ConfigurableApplicationContext context, Settings settings,
+           VisklyProperties props, SettingsWindow window, LastDictation last,
+           Health health, LongSupplier nanos, BiConsumer<String, String> notices) {
         this.health = health;
         this.context = context;
         this.settings = settings;
         this.props = props;
         this.window = window;
         this.last = last;
+        this.nanos = nanos;
+        this.notices = notices != null ? notices : this::display;
     }
 
     @Override
@@ -125,15 +159,18 @@ public class TrayUi implements SmartLifecycle {
         installQuitHandler();
         installReopenHandler();
         if (!SystemTray.isSupported()) {
-            log.warn("This system has no menu bar for applications — skipping the icon");
+            log.warn("This system has no menu bar for applications: skipping the icon");
             return;
         }
         try {
             menu = new PopupMenu();
 
-            hint = new MenuItem(hint(settings.hotkey()));
+            hint = new MenuItem(hintText());
             hint.setEnabled(false);
-            settings.onChange(s -> hint.setLabel(hint(s.hotkey())));
+            // The settings are saved from more threads than the event thread, the one
+            // that loads a model among them, and a menu is changed on the event thread
+            // only. And what the line says is not always the shortcut: see relabel().
+            settings.onChange(s -> relabel());
             menu.add(hint);
             menu.addSeparator();
 
@@ -181,7 +218,7 @@ public class TrayUi implements SmartLifecycle {
             blink = new javax.swing.Timer(BLINK_MILLIS, e -> show(state));
             blink.setRepeats(false);
         } catch (Exception e) {
-            log.warn("Could not add the menu bar icon — carrying on without it", e);
+            log.warn("Could not add the menu bar icon: carrying on without it", e);
             icon = null;
         }
     }
@@ -199,12 +236,14 @@ public class TrayUi implements SmartLifecycle {
     public void onLatched(SessionEvents.RecordingLatched event) {
         String key = ModifierKey.valueOf(settings.hotkey()).shortLabel();
         busy(ACTIVE, "Viskly: recording hands-free, press " + key + " to finish");
-        label("Recording hands-free. Press " + key + " to finish");
+        handsFree = true;
+        relabel();
     }
 
     @EventListener
     public void onRecordingStopped(SessionEvents.RecordingStopped event) {
-        label(hint(settings.hotkey()));
+        handsFree = false;
+        relabel();
         busy(ACTIVE, "Viskly: transcribing");
     }
 
@@ -219,7 +258,8 @@ public class TrayUi implements SmartLifecycle {
     }
 
     private void idle() {
-        label(hint(settings.hotkey()));
+        handsFree = false;
+        relabel();
         synchronized (look) {
             busy = false;
             paint(idleColor(condition), idleTooltip(condition));
@@ -329,7 +369,8 @@ public class TrayUi implements SmartLifecycle {
      */
     @EventListener
     public void onCutShort(SessionEvents.RecordingCutShort event) {
-        label(hint(settings.hotkey()));
+        handsFree = false;
+        relabel();
         // Not idle(): with the key still down the dictation is not over, and whatever
         // health has to say waits until it is.
         synchronized (look) {
@@ -357,14 +398,29 @@ public class TrayUi implements SmartLifecycle {
 
     @EventListener
     public void onMicrophoneUnavailable(SessionEvents.MicrophoneUnavailable event) {
-        long now = System.nanoTime();
-        if (now - microphoneNoticeAt < SAME_NOTICE_NANOS) {
-            return;
+        if (due(Notice.MICROPHONE)) {
+            notify("Viskly has no microphone",
+                    "Nothing was recorded. Choose an input in Settings > General and check the "
+                            + "microphone in Settings > Permissions.");
         }
-        microphoneNoticeAt = now;
-        notify("Viskly has no microphone",
-                "Nothing was recorded. Choose an input in Settings > General and check the "
-                        + "microphone in Settings > Permissions.");
+    }
+
+    /**
+     * Whether a notice of this kind may be shown now: once in ten seconds. Every one of
+     * them answers a key press, a press that got no dictation is pressed again at once,
+     * and the third identical notification in five seconds says nothing the first did not.
+     * Each kind keeps its own time, so a different problem is still reported straight away.
+     */
+    private boolean due(Object kind) {
+        synchronized (noticed) {
+            long now = nanos.getAsLong();
+            Long shown = noticed.get(kind);
+            if (shown != null && now - shown < SAME_NOTICE_NANOS) {
+                return false;
+            }
+            noticed.put(kind, now);
+            return true;
+        }
     }
 
     /** Title and text. Static and separate so the wording can be tested without a menu bar. */
@@ -396,11 +452,17 @@ public class TrayUi implements SmartLifecycle {
      * the shortcut, nothing happened, and without this they would have no idea why. An "it
      * worked" message on every dictation would be exactly the kind of noise that makes
      * people turn notifications off.
+     *
+     * <p>The settings window answers the same event by coming forward, once: see
+     * {@link SettingsWindow#onModelMissing}. The notice therefore says where to go and not
+     * that the window is opening, which from the second press on would not be true.
      */
     @EventListener
     public void onModelMissing(SessionEvents.ModelMissing event) {
-        notify("Viskly needs a model",
-                "Dictation is off until a model is downloaded. Opening settings.");
+        if (due(Notice.MODEL_MISSING)) {
+            notify("Viskly needs a model",
+                    "Dictation is off until a model is downloaded. Get one in Settings > Models.");
+        }
     }
 
     /**
@@ -409,24 +471,33 @@ public class TrayUi implements SmartLifecycle {
      */
     @EventListener
     public void onModelLoading(SessionEvents.ModelLoading event) {
-        notify("Viskly is still loading its model", "Try again in a few seconds.");
+        if (due(Notice.MODEL_LOADING)) {
+            notify("Viskly is still loading its model", "Try again in a few seconds.");
+        }
     }
 
     /**
-     * The settings window opens by itself only for a missing model. A model that is there
-     * and will not load needs the same pane, where another can be chosen, so this opens it.
+     * A model that is there and will not load needs the Models section, where another can
+     * be chosen, so the window comes forward for it as it does for a missing one: for the
+     * first press, and not again until something about the model has changed.
      */
     @EventListener
     public void onModelFailed(SessionEvents.ModelFailed event) {
-        String[] notice = modelFailedNotice(event.reason());
-        notify(notice[0], notice[1]);
-        window.show(SettingsWindow.MODEL);
+        if (due(Notice.MODEL_FAILED)) {
+            String[] notice = modelFailedNotice(event.reason());
+            notify(notice[0], notice[1]);
+        }
+        window.forwardForFailedModel();
     }
 
     @EventListener
     public void onNotPasted(SessionEvents.TextNotPasted event) {
-        String[] notice = notPastedNotice(event.cause());
-        notify(notice[0], notice[1]);
+        // By cause: a clipboard that could not be written is not the news that a paste
+        // without Accessibility is, and must not be swallowed for coming soon after it.
+        if (due(event.cause())) {
+            String[] notice = notPastedNotice(event.cause());
+            notify(notice[0], notice[1]);
+        }
     }
 
     /** Title and text. The reason is the engine's own sentence; it may be missing. */
@@ -437,7 +508,7 @@ public class TrayUi implements SmartLifecycle {
         }
         return new String[] {
             "Viskly could not load its model",
-            (why.isEmpty() ? "" : why + " ") + "Opening settings to choose another."};
+            (why.isEmpty() ? "" : why + " ") + "Choose another in Settings > Models."};
     }
 
     /**
@@ -468,19 +539,16 @@ public class TrayUi implements SmartLifecycle {
      * forward is what would send the next paste to the wrong place.
      */
     private void notify(String title, String text) {
+        notices.accept(title, text);
+    }
+
+    private void display(String title, String text) {
         TrayIcon target = icon;
         if (target != null) {
             target.displayMessage(title, text, TrayIcon.MessageType.WARNING);
         }
     }
 
-    /**
-     * Cmd+Q, Quit from Activity Monitor and logging out all arrive as an Apple event. The
-     * JDK's default handler answers it by calling System.exit on the AppKit thread, and the
-     * shutdown hook then waits for AWT work that needs that same thread: removing this icon
-     * blocks on the tree lock while the event thread, holding it, waits for AppKit. The
-     * process hangs for good and only kill -9 ends it.
-     */
     /**
      * Opening Viskly while it already runs (a double click in Finder, Spotlight, Launchpad)
      * used to do nothing visible: no Dock icon, no window, only a menu bar item that a
@@ -496,6 +564,13 @@ public class TrayUi implements SmartLifecycle {
         Desktop.getDesktop().addAppEventListener((AppReopenedListener) event -> window.show());
     }
 
+    /**
+     * Cmd+Q, Quit from Activity Monitor and logging out all arrive as an Apple event. The
+     * JDK's default handler answers it by calling System.exit on the AppKit thread, and the
+     * shutdown hook then waits for AWT work that needs that same thread: removing this icon
+     * blocks on the tree lock while the event thread, holding it, waits for AppKit. The
+     * process hangs for good and only kill -9 ends it.
+     */
     private void installQuitHandler() {
         if (!Desktop.isDesktopSupported()
                 || !Desktop.getDesktop().isSupported(Desktop.Action.APP_QUIT_HANDLER)) {
@@ -514,15 +589,73 @@ public class TrayUi implements SmartLifecycle {
      * process as the running instance and the next launch only brings it forward.
      */
     private void quit(Runnable exit) {
+        // Quit chosen twice, or Cmd+Q after it: the first is on its way.
+        if (quitting.compareAndSet(false, true)) {
+            // halt, not exit. System.exit runs the shutdown hooks before it ends anything,
+            // Spring's among them, and that one closes the context again: it can end up
+            // waiting behind the very close that is stuck, and an exit that waits is the
+            // hang this is here to end. halt runs no hook and waits for nothing. What it
+            // skips is what a stuck close had not got to either: the log is flushed line
+            // by line, the history is a database that survives being cut off, and a
+            // download keeps its partial file.
+            quit(context::close, exit, () -> Runtime.getRuntime().halt(0), QUIT_PATIENCE_MILLIS);
+        }
+    }
+
+    /**
+     * The quitting itself, with its parts handed in so that it can be tried without ending
+     * the test that tries it.
+     *
+     * <p>Closing takes the lock a transcription or a model load holds, since freeing a
+     * model under a native call crashes. It waited without limit: quitting while a long
+     * recording was being transcribed left a process with no icon running for as long as
+     * that took, and a native call that hung made it permanent. A watchdog, started before
+     * the close, now ends the process when the quit has not finished in time. It is a
+     * daemon, so it cannot be what keeps the process alive, and it watches the exit as
+     * well as the close: an exit stuck in a shutdown hook is the same invisible process.
+     *
+     * @param giveUp ends the process without waiting for anything; see {@link #quit(Runnable)}
+     */
+    static void quit(Runnable close, Runnable exit, Runnable giveUp, long patienceMillis) {
+        AtomicBoolean closed = new AtomicBoolean();
+        AtomicBoolean done = new AtomicBoolean();
+        Thread.ofPlatform().name("viskly-quit-watchdog").daemon().start(() -> {
+            try {
+                Thread.sleep(patienceMillis);
+            } catch (InterruptedException e) {
+                return;
+            }
+            if (!done.get()) {
+                log.warn("Quitting did not finish in {} ms ({}). Ending the process anyway.",
+                        patienceMillis, closed.get() ? "the exit is stuck"
+                                : "still closing: a transcription or a model load has not returned");
+                giveUp.run();
+            }
+        });
         Thread.ofPlatform().name("viskly-quit").start(() -> {
-            context.close();
+            try {
+                close.run();
+            } catch (RuntimeException | Error e) {
+                // Half closed is still on the way out: with the icon possibly gone
+                // already, staying is the one outcome nobody can do anything about.
+                log.error("Closing failed; exiting all the same", e);
+            }
+            closed.set(true);
             exit.run();
+            done.set(true);
         });
     }
 
-    /** The key as it is printed on the keyboard, not the constant it is stored as. */
-    private static String hint(String key) {
-        return "Hold " + ModifierKey.valueOf(key).shortLabel() + " and speak";
+    /**
+     * What the greyed line at the top of the menu says. Hands-free has no key to let go
+     * of, so while such a recording runs it says how that ends, in the key as it is now:
+     * saving the settings in the middle of one used to put "Hold ... and speak" back.
+     */
+    String hintText() {
+        // The key as it is printed on the keyboard, not the constant it is stored as.
+        String key = ModifierKey.valueOf(settings.hotkey()).shortLabel();
+        return handsFree ? "Recording hands-free. Press " + key + " to finish"
+                : "Hold " + key + " and speak";
     }
 
     private void paint(Color color, String tooltip) {
@@ -543,10 +676,14 @@ public class TrayUi implements SmartLifecycle {
         }
     }
 
-    private void label(String text) {
+    /**
+     * From any thread. The text is worked out on the event thread, when the label is set:
+     * of two changes that cross, the one set last then says what is true last.
+     */
+    private void relabel() {
         MenuItem item = hint;
         if (item != null) {
-            EventQueue.invokeLater(() -> item.setLabel(text));
+            EventQueue.invokeLater(() -> item.setLabel(hintText()));
         }
     }
 

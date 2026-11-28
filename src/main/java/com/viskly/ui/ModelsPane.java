@@ -3,14 +3,9 @@
 
 package com.viskly.ui;
 
-import java.awt.Dimension;
 import java.awt.FileDialog;
 import java.awt.Frame;
-import java.awt.Graphics;
-import java.awt.Graphics2D;
 import java.awt.Window;
-import java.awt.event.ComponentAdapter;
-import java.awt.event.ComponentEvent;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -28,7 +23,6 @@ import com.viskly.model.InstalledModel;
 import com.viskly.model.ModelStore;
 import com.viskly.ui.theme.Ask;
 import com.viskly.ui.theme.Column;
-import com.viskly.ui.theme.Draw;
 import com.viskly.ui.theme.FlatButton;
 import com.viskly.ui.theme.Hint;
 import com.viskly.ui.theme.Ink;
@@ -41,31 +35,50 @@ import com.viskly.ui.theme.Scroll;
  *
  * <p>The pane holds no state of its own beyond the cards. What is installed is asked of
  * the store, what is in use of the engine, and what is under way of {@link ModelActivity},
- * each time {@link #refresh} runs; {@link ModelRows} turns the three into what is shown.
+ * each time a {@link View} is made; {@link ModelRows} turns the three into what is shown.
  * That is what lets a download go on with the window closed and be found, at the right
- * percentage, when it is opened again.
+ * percentage, when it is opened again. The asking reads the disk, so it is done off the
+ * event thread, by the window; the pane is handed the result.
  *
  * <p>The cards scroll and the two buttons that are about no model in particular stay put
  * underneath, as Save does in General.
  */
 final class ModelsPane {
 
-    private final ModelStore store;
-    private final SpeechEngine engine;
     private final ModelActivity activity;
 
     private final Pane pane = new Pane("Speech models", "Checking", Ink.AMBER);
     private final Hint summary = new Hint("");
-    private final Notice notice = new Notice();
+    /**
+     * What became of a file the user chose, when it was refused. A paragraph in the pane
+     * and not a dialog: the copy and the load take a while, and the answer may arrive after
+     * the window has been closed or another section opened.
+     */
+    private final Hint notice = Hint.notice();
     private final Column column = new Column();
     private final Map<String, ModelCard> cards = new LinkedHashMap<>();
     private final FlatButton choose;
     private final JLabel footnote = Parts.note("");
-    private String line = "";
 
-    ModelsPane(ModelStore store, SpeechEngine engine, ModelActivity activity) {
-        this.store = store;
-        this.engine = engine;
+    /**
+     * Everything the section shows, as it was at one moment.
+     *
+     * @param notice      what became of the last file chosen from disk, when it was refused
+     * @param installing  a file from disk is being copied in and tried
+     * @param downloading a download is running, so the others wait
+     */
+    record View(ModelRows.Summary summary, List<ModelRows.Row> rows, String notice,
+                boolean installing, boolean downloading) {
+
+        /** Off the event thread when the disk was read there; this itself reads none. */
+        static View of(ModelRows.Disk disk, SpeechEngine engine, ModelActivity activity) {
+            return new View(ModelRows.summary(disk, engine, activity),
+                    List.copyOf(ModelRows.rows(disk, engine, activity)), activity.notice(),
+                    activity.installing(), activity.transfer().isPresent());
+        }
+    }
+
+    ModelsPane(ModelStore store, ModelActivity activity) {
         this.activity = activity;
 
         // The line about the folder and a refused file scroll away with the cards. Pinned
@@ -86,30 +99,25 @@ final class ModelsPane {
         return pane;
     }
 
-    /** Brings everything in line with the store, the engine and the activity. Event thread. */
-    void refresh() {
-        ModelRows.Summary now = ModelRows.summary(store, engine, activity);
-        pane.heading(now.heading(), ModelCard.colour(now.tone()));
-        if (!now.line().equals(line)) {
-            // Not on every refresh: setting it lays the pane out again, and during a
-            // download this runs every second.
-            line = now.line();
-            summary.text(line);
-        }
-        notice.text(activity.notice());
+    /** Brings everything in line with what was read. Event thread. */
+    void show(View now) {
+        pane.heading(now.summary().heading(), ModelCard.colour(now.summary().tone()));
+        // Neither lays the pane out again unless its text changed, and during a download
+        // this runs every second.
+        summary.text(now.summary().line());
+        notice.text(now.notice());
 
-        List<ModelRows.Row> rows = ModelRows.rows(store, engine, activity);
+        List<ModelRows.Row> rows = now.rows();
         List<String> keys = rows.stream().map(ModelRows.Row::key).toList();
         if (!keys.equals(new ArrayList<>(cards.keySet()))) {
             arrange(rows);
         }
         rows.forEach(row -> cards.get(row.key()).show(row));
 
-        boolean installing = activity.installing();
-        choose.setEnabled(!installing);
-        choose.setText(installing ? "Adding the file" : "Choose a file");
+        choose.setEnabled(!now.installing());
+        choose.setText(now.installing() ? "Adding the file" : "Choose a file");
         // The reason the other Download buttons are grey, where the eye goes to look for it.
-        footnote.setText(activity.transfer().isPresent() ? "One download at a time." : "");
+        footnote.setText(now.downloading() ? "One download at a time." : "");
     }
 
     /**
@@ -160,9 +168,12 @@ final class ModelsPane {
                 : Ask.confirm(owner(), "Delete " + row.name() + "?", freed
                         + "It can be downloaded again whenever you want it.", "Delete", true);
         if (confirmed && !activity.delete(model)) {
-            // Between the question and the answer it may have become the model in use.
+            // Between the question and the answer it may have become the model in use, or
+            // a load or a download of it may have begun.
             Ask.tell(owner(), "It was not deleted",
-                    "The model in use cannot be removed. Switch to another one first.");
+                    "A model cannot be removed while it is in use or being downloaded, and "
+                            + "none can while one is being loaded. Try again when that has "
+                            + "finished, or switch to another model first.");
         }
     }
 
@@ -202,76 +213,5 @@ final class ModelsPane {
 
     private Window owner() {
         return SwingUtilities.getWindowAncestor(pane);
-    }
-
-    /**
-     * What became of a file the user chose, when it was refused. A paragraph in the pane
-     * and not a dialog: the copy and the load take a while, and the answer may arrive after
-     * the window has been closed or another section opened.
-     */
-    private static final class Notice extends JComponent {
-
-        private static final long serialVersionUID = 1L;
-
-        private static final int LINE = 18;
-        private static final int ABOVE = 10;
-        private static final int INDENT = 16;
-
-        private String text = "";
-
-        Notice() {
-            setAlignmentX(LEFT_ALIGNMENT);
-            // The number of lines depends on the width, known only after layout; see Hint.
-            addComponentListener(new ComponentAdapter() {
-                @Override
-                public void componentResized(ComponentEvent e) {
-                    revalidate();
-                }
-            });
-        }
-
-        void text(String value) {
-            if (!value.equals(text)) {
-                text = value;
-                revalidate();
-                repaint();
-            }
-        }
-
-        private List<String> lines(int width) {
-            return Draw.wrap(getFontMetrics(Ink.body(12)), text, Math.max(80, width - INDENT));
-        }
-
-        @Override
-        public Dimension getPreferredSize() {
-            int width = getWidth() > 0 ? getWidth() : 460;
-            return new Dimension(width, text.isEmpty() ? 0 : ABOVE + lines(width).size() * LINE + 2);
-        }
-
-        @Override
-        public Dimension getMaximumSize() {
-            return new Dimension(Integer.MAX_VALUE, getPreferredSize().height);
-        }
-
-        @Override
-        public Dimension getMinimumSize() {
-            return new Dimension(0, getPreferredSize().height);
-        }
-
-        @Override
-        protected void paintComponent(Graphics g) {
-            if (text.isEmpty()) {
-                return;
-            }
-            Graphics2D g2 = Draw.smooth((Graphics2D) g.create());
-            g2.setColor(Ink.ACCENT);
-            g2.fillOval(1, ABOVE + LINE / 2 - 4, 7, 7);
-            int y = ABOVE + LINE / 2;
-            for (String line : lines(getWidth())) {
-                Draw.text(g2, line, Ink.body(12), Ink.MUTED, INDENT, y);
-                y += LINE;
-            }
-            g2.dispose();
-        }
     }
 }

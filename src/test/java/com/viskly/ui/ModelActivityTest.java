@@ -278,6 +278,57 @@ class ModelActivityTest {
         assertThat(row("turbo").state()).isEqualTo(State.NOT_INSTALLED);
     }
 
+    @Test
+    void aServerThatNeverResumesIsGivenUpAfterFetchingTheModelThreeTimesOver() throws Exception {
+        // A proxy that answers "the rest from byte N" with the whole file, on a line that
+        // drops a little later each time. Every attempt starts at zero and gets further
+        // than the one before, which used to count as progress, for ever.
+        FakeModels.Line line = models.line("turbo");
+        line.ignoresRange = true;
+        line.cutAfter = 1_200_000;
+        line.cutGrowth = 20_000;
+        activity = quick(5, 5, 5);
+
+        activity.download("turbo");
+        awaitIdle();
+
+        long fetched = 0;
+        long cut = 1_200_000;
+        int attempts = 0;
+        while (fetched <= ModelActivity.MOST_TIMES_OVER * SIZE) {
+            fetched += cut;
+            cut += 20_000;
+            attempts++;
+        }
+        assertThat(requestsFor("turbo")).as("it stopped, and where the bound says")
+                .isEqualTo(attempts);
+        assertThat(models.requests).as("it did ask for the rest each time")
+                .filteredOn(request -> request.contains("bytes=")).hasSize(attempts - 1);
+        Row turbo = row("turbo");
+        assertThat(turbo.state()).isEqualTo(State.INTERRUPTED);
+        assertThat(turbo.status()).startsWith(ModelActivity.IN_CIRCLES)
+                .as("no promise that Resume continues: this server does not")
+                .endsWith(" are on disk. Resume tries once more.")
+                .doesNotContain("continues from there");
+        assertThat(turbo.actions()).containsExactly(Action.RESUME, Action.DISCARD);
+        assertThat(models.engine.activeModel()).isEmpty();
+    }
+
+    @Test
+    void aLineThatOnlyDropsIsNotMistakenForOneThatGoesInCircles() throws Exception {
+        // With resuming, each byte is fetched once however often the line drops, so the
+        // bound on bytes fetched is never reached: thirty attempts, one download.
+        FakeModels.Line line = models.line("turbo");
+        line.cutAfter = 100_000;
+        activity = quick(1, 1, 1);
+
+        activity.download("turbo");
+        awaitIdle();
+
+        assertThat(requestsFor("turbo")).isEqualTo(30);
+        assertThat(row("turbo").state()).isEqualTo(State.ACTIVE);
+    }
+
     // ---------- using and removing ----------
 
     @Test
@@ -343,6 +394,47 @@ class ModelActivityTest {
         assertThat(models.engine.activeModel()).map(InstalledModel::id).contains("small");
         assertThat(activity.notice()).isEqualTo("ggml-medium.bin was not added. whisper.cpp could "
                 + "not load ggml-medium.bin. The copy has been removed. Small is still in use.");
+    }
+
+    @Test
+    void aFileThatWasInTheFolderAlreadyIsNotDeletedForFailingToLoad() throws Exception {
+        // Picked from inside the models folder, the "copy" the store hands back is the
+        // file that was there all along: the user's own, and nothing this install made.
+        models.seed("small");
+        models.engine.switchTo("small");
+        Path own = FakeModels.ggml(models.directory.resolve("ggml-medium.bin"), 11_000_000);
+        models.broken.put("ggml-medium.bin", "whisper.cpp could not load ggml-medium.bin.");
+
+        activity.install(own);
+        await("the attempt to end", () -> !activity.installing());
+
+        assertThat(own).as("it would not load, and it is still theirs").exists();
+        assertThat(models.engine.activeModel()).map(InstalledModel::id).contains("small");
+        assertThat(activity.notice()).isEqualTo("ggml-medium.bin was in the models folder already "
+                + "and would not load. whisper.cpp could not load ggml-medium.bin. "
+                + "Small is still in use.");
+    }
+
+    @Test
+    void aDownloadThatLeftNothingBehindIsFailedWithTryAgainWhateverTheStoreSaid() throws Exception {
+        // The store's newer refusals ("The server sent more than the file holds", "The
+        // server sent something else than the model") keep no partial file, like this one:
+        // what decides between Resume and Try again is what is on disk, not the sentence.
+        models.line("turbo").status = 503;
+        activity = quick();
+
+        activity.download("turbo");
+        awaitIdle();
+
+        Row turbo = row("turbo");
+        assertThat(models.store.diskUse("turbo")).isZero();
+        assertThat(turbo.state()).isEqualTo(State.FAILED);
+        assertThat(turbo.actions()).containsExactly(Action.RETRY);
+        assertThat(ModelRows.failure("The server sent something else than the model. If this "
+                + "network asks you to sign in first, do that and try again."))
+                .as("a sentence of the store's own is shown as it stands")
+                .isEqualTo("The server sent something else than the model. If this network asks "
+                        + "you to sign in first, do that and try again.");
     }
 
     @Test

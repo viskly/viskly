@@ -113,7 +113,9 @@ final class ModelCard extends JPanel {
                     e -> onAction.accept(row, action));
             // Six cards each have a button called "Use"; a screen reader needs the model.
             button.getAccessibleContext().setAccessibleName(action.label() + " " + row.name());
-            if (i == 0 && !row.blocked().isEmpty()) {
+            // Delete as well as the main action: on a card that has one, what blocks the
+            // main action is a load, and no file goes while a model is being loaded.
+            if ((i == 0 || action == ModelRows.Action.DELETE) && !row.blocked().isEmpty()) {
                 button.setEnabled(false);
                 button.setToolTipText(row.blocked());
             }
