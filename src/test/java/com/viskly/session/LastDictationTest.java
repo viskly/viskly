@@ -14,6 +14,7 @@ import org.springframework.context.annotation.AnnotationConfigApplicationContext
 
 import com.viskly.inject.TextInjector;
 import com.viskly.session.SessionEvents.TextNotPasted;
+import com.viskly.session.SessionEvents.TextNotPasted.Cause;
 import com.viskly.session.SessionEvents.TranscriptReady;
 
 class LastDictationTest {
@@ -98,7 +99,14 @@ class LastDictationTest {
         last.paste();
         runQueued();
 
-        assertThat(published).containsExactly(new TextNotPasted("Paste it yourself: Cmd+V"));
+        assertThat(published).containsExactly(new TextNotPasted(Cause.NOT_DELIVERED));
+
+        injector.canPaste = false;
+        last.paste();
+        runQueued();
+
+        assertThat(published).as("the same result, for the reason that can be fixed")
+                .last().isEqualTo(new TextNotPasted(Cause.NO_ACCESSIBILITY));
     }
 
     @Test
@@ -112,8 +120,8 @@ class LastDictationTest {
         runQueued();
 
         assertThat(published).containsExactly(
-                new TextNotPasted("Could not even reach the clipboard"),
-                new TextNotPasted("Could not even reach the clipboard"));
+                new TextNotPasted(Cause.CLIPBOARD_FAILED),
+                new TextNotPasted(Cause.CLIPBOARD_FAILED));
     }
 
     @Test
@@ -160,6 +168,12 @@ class LastDictationTest {
         final List<String> calls = new ArrayList<>();
         Result insertResult = Result.PASTED;
         Result copyResult = Result.CLIPBOARD_ONLY;
+        boolean canPaste = true;
+
+        @Override
+        public boolean canPaste() {
+            return canPaste;
+        }
 
         @Override
         public Result insert(String text) {

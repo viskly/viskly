@@ -26,6 +26,9 @@ import com.viskly.config.VisklyProperties;
 import com.viskly.hotkey.HotkeyListener;
 import com.viskly.session.SessionEvents.DictationBusy;
 import com.viskly.session.SessionEvents.DictationDiscarded;
+import com.viskly.session.SessionEvents.DictationDiscarded.Reason;
+import com.viskly.session.SessionEvents.ModelFailed;
+import com.viskly.session.SessionEvents.ModelLoading;
 import com.viskly.session.SessionEvents.MicrophoneUnavailable;
 import com.viskly.session.SessionEvents.ModelMissing;
 import com.viskly.session.SessionEvents.RecordingCutShort;
@@ -34,6 +37,7 @@ import com.viskly.session.SessionEvents.RecordingStarted;
 import com.viskly.session.SessionEvents.RecordingStopped;
 import com.viskly.session.SessionEvents.TranscriptReady;
 import com.viskly.settings.Settings;
+import com.viskly.text.TextProcessor;
 
 /**
  * The state machine with every port replaced: no microphone, no AppKit, no model, and a
@@ -62,6 +66,7 @@ class DictationSessionTest {
     private final Deque<Runnable> transcriptions = new ArrayDeque<>();
     private final Deque<Runnable> timers = new ArrayDeque<>();
     private Consumer<Object> onEvent = event -> { };
+    private TextProcessor clean = (raw, language) -> raw;
 
     private Settings settings;
     private DictationSession session;
@@ -81,7 +86,8 @@ class DictationSessionTest {
             events.add(event);
             onEvent.accept(event);
         };
-        session = new DictationSession(hotkey, microphone, engine, (raw, language) -> raw, PROPS,
+        session = new DictationSession(hotkey, microphone, engine,
+                (raw, language) -> clean.process(raw, language), PROPS,
                 settings, publisher, transcriptions::add, (millis, task) -> timers.add(task), now::get);
         session.onReady();
     }
@@ -119,7 +125,7 @@ class DictationSessionTest {
 
         assertThat(microphone.recording).isFalse();
         assertThat(events).containsExactly(new RecordingStarted(),
-                new DictationDiscarded("cancelled with Escape"));
+                new DictationDiscarded(Reason.CANCELLED, "cancelled with Escape"));
         assertThat(hotkey.recordingSignals).containsExactly(true, false);
 
         hotkey.release(); // the key is still coming up
@@ -138,7 +144,7 @@ class DictationSessionTest {
         hotkey.release();
 
         assertThat(events).containsExactly(new RecordingStarted(), new RecordingStopped(120, 120 * 16),
-                new DictationDiscarded("too short: 120 ms"));
+                new DictationDiscarded(Reason.TOO_SHORT, "too short: 120 ms"));
         assertThat(transcriptions).isEmpty();
 
         hotkey.press();
@@ -197,6 +203,52 @@ class DictationSessionTest {
     }
 
     @Test
+    void aModelThatIsStillLoadingIsNotReportedAsMissing() {
+        engine.ready = false;
+        engine.unready = Transcriber.Unready.LOADING;
+
+        hotkey.press();
+        hotkey.release();
+
+        assertThat(events).containsExactly(new ModelLoading());
+        assertThat(microphone.starts).isZero();
+    }
+
+    @Test
+    void aModelThatDidNotLoadIsReportedWithTheReason() {
+        engine.ready = false;
+        engine.unready = Transcriber.Unready.failed("The file is not a whisper.cpp model.");
+
+        hotkey.press();
+        hotkey.release();
+
+        assertThat(events).containsExactly(new ModelFailed("The file is not a whisper.cpp model."));
+        assertThat(microphone.starts).isZero();
+    }
+
+    @Test
+    void aRecordingOfNothingButZerosIsBlamedOnTheMicrophoneNotOnTheSpeaker() {
+        engine.result = "";
+        microphone.willReturn(new float[2 * RATE]);
+
+        dictateFor(2_000);
+
+        assertThat(engine.calls).as("the model is still asked, as before").isEqualTo(1);
+        assertThat(lastEvent(DictationDiscarded.class)).isEqualTo(new DictationDiscarded(
+                Reason.SILENT_MICROPHONE, "the microphone delivered only zeros (2000 ms of audio)"));
+    }
+
+    @Test
+    void textTheCleanUpRemovedEntirelyIsNotCalledSilence() {
+        clean = (raw, language) -> " ";
+
+        dictateFor(2_000);
+
+        assertThat(lastEvent(DictationDiscarded.class)).isEqualTo(new DictationDiscarded(
+                Reason.NOTHING_LEFT, "nothing left after clean-up"));
+    }
+
+    @Test
     void withoutAnOpenMicrophoneThePressIsRefusedOutLoud() {
         microphone.available = false;
 
@@ -218,8 +270,8 @@ class DictationSessionTest {
 
         dictateFor(740);
 
-        assertThat(lastEvent(DictationDiscarded.class).reason())
-                .isEqualTo("the model returned no text (740 ms of audio)");
+        assertThat(lastEvent(DictationDiscarded.class)).isEqualTo(new DictationDiscarded(
+                Reason.NOTHING_HEARD, "the model returned no text (740 ms of audio)"));
         assertThat(events).noneMatch(TranscriptReady.class::isInstance);
     }
 
@@ -227,7 +279,8 @@ class DictationSessionTest {
     void aFailingModelDoesNotLeaveTheSessionStuck() {
         engine.failure = new IllegalStateException("out of memory");
         dictateFor(2_000);
-        assertThat(lastEvent(DictationDiscarded.class).reason()).isEqualTo("error: out of memory");
+        assertThat(lastEvent(DictationDiscarded.class))
+                .isEqualTo(new DictationDiscarded(Reason.ERROR, "error: out of memory"));
 
         engine.failure = null;
         dictateFor(2_000);
@@ -410,7 +463,7 @@ class DictationSessionTest {
         hotkey.cancel();
 
         assertThat(microphone.recording).isFalse();
-        assertThat(lastEvent(DictationDiscarded.class).reason()).isEqualTo("cancelled with Escape");
+        assertThat(lastEvent(DictationDiscarded.class).reason()).isEqualTo(Reason.CANCELLED);
         assertThat(hotkey.recordingSignals).containsExactly(true, false);
         assertThat(transcriptions).isEmpty();
 
@@ -428,7 +481,7 @@ class DictationSessionTest {
         runTimers();
 
         assertThat(events).containsExactly(new RecordingStarted(),
-                new DictationDiscarded("cancelled with Escape"));
+                new DictationDiscarded(Reason.CANCELLED, "cancelled with Escape"));
     }
 
     @Test
@@ -445,7 +498,7 @@ class DictationSessionTest {
 
         assertThat(microphone.recording).isFalse();
         assertThat(events).containsExactly(new RecordingStarted(),
-                new DictationDiscarded("too short: 400 ms"));
+                new DictationDiscarded(Reason.TOO_SHORT, "too short: 400 ms"));
         assertThat(hotkey.recordingSignals).containsExactly(true, false);
         assertThat(engine.calls).isZero();
     }
@@ -664,6 +717,7 @@ class DictationSessionTest {
     private static final class FakeEngine implements Transcriber {
 
         private boolean ready = true;
+        private Unready unready = Unready.MISSING;
         private String result = "hello";
         private RuntimeException failure;
         private int calls;
@@ -673,6 +727,11 @@ class DictationSessionTest {
         @Override
         public boolean isReady() {
             return ready;
+        }
+
+        @Override
+        public Unready whyNotReady() {
+            return unready;
         }
 
         @Override

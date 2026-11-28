@@ -257,13 +257,67 @@ public class TrayUi implements SmartLifecycle {
      */
     @EventListener
     public void onModelMissing(SessionEvents.ModelMissing event) {
-        notify("Viskly needs its model",
-                "Dictation is off until the model is downloaded. Opening settings.");
+        notify("Viskly needs a model",
+                "Dictation is off until a model is downloaded. Opening settings.");
+    }
+
+    /**
+     * Said, and nothing opened: the user can do nothing about a model that is loading but
+     * wait, and a settings window coming forward would suggest otherwise.
+     */
+    @EventListener
+    public void onModelLoading(SessionEvents.ModelLoading event) {
+        notify("Viskly is still loading its model", "Try again in a few seconds.");
+    }
+
+    /**
+     * The settings window opens by itself only for a missing model. A model that is there
+     * and will not load needs the same pane, where another can be chosen, so this opens it.
+     */
+    @EventListener
+    public void onModelFailed(SessionEvents.ModelFailed event) {
+        String[] notice = modelFailedNotice(event.reason());
+        notify(notice[0], notice[1]);
+        window.show(SettingsWindow.MODEL);
     }
 
     @EventListener
     public void onNotPasted(SessionEvents.TextNotPasted event) {
-        notify("Viskly: text is in the clipboard", event.reason());
+        String[] notice = notPastedNotice(event.cause());
+        notify(notice[0], notice[1]);
+    }
+
+    /** Title and text. The reason is the engine's own sentence; it may be missing. */
+    static String[] modelFailedNotice(String reason) {
+        String why = reason == null ? "" : reason.strip();
+        if (!why.isEmpty() && !why.endsWith(".")) {
+            why += ".";
+        }
+        return new String[] {
+            "Viskly could not load its model",
+            (why.isEmpty() ? "" : why + " ") + "Opening settings to choose another."};
+    }
+
+    /**
+     * Title and text. A missing Accessibility consent used to surface as the bare "Paste
+     * it yourself: Cmd+V", every time, with nothing to say that one switch would end it;
+     * and a clipboard that could not be written was announced under a title claiming the
+     * text was in the clipboard.
+     */
+    static String[] notPastedNotice(SessionEvents.TextNotPasted.Cause cause) {
+        return switch (cause) {
+            case NO_ACCESSIBILITY -> new String[] {
+                "Viskly could not paste",
+                "Viskly cannot paste without Accessibility. The text is on the clipboard: "
+                        + "press Cmd+V. Open Settings > Permissions to allow it."};
+            case NOT_DELIVERED -> new String[] {
+                "Viskly could not paste",
+                "The text is on the clipboard: press Cmd+V."};
+            case CLIPBOARD_FAILED -> new String[] {
+                "Viskly could not deliver the text",
+                "The clipboard could not be reached. Choose Paste last dictation in the "
+                        + "menu to try again."};
+        };
     }
 
     /**

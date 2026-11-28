@@ -47,10 +47,11 @@ import com.viskly.session.SessionEvents;
  * because the processing time is not known in advance. A different shape and colour carry
  * the message "stop talking, wait".
  *
- * <p>Three states need words, because a colour cannot say what to do next: a hands-free
+ * <p>Four states need words, because a colour cannot say what to do next: a hands-free
  * recording (how to end it, with no key held to let go of), a recording the microphone
- * ended by itself while the key is still down, and a press that arrived while the previous
- * dictation is still with the model. The pill grows to the right by the width of a short
+ * ended by itself while the key is still down, a press that arrived while the previous
+ * dictation is still with the model, and a dictation that came to nothing (why, for a
+ * moment, before the pill goes). The pill grows to the right by the width of a short
  * caption for exactly as long as one of those holds, and is back to bars alone otherwise.
  *
  * <p>This window's most important property is invisible: it <b>must not take focus</b>.
@@ -73,6 +74,12 @@ public class RecordingIndicator implements SmartLifecycle {
 
     /** How long "Still transcribing" stays, in frames of the meter: about a second and a half. */
     private static final int BUSY_FRAMES = 45;
+    /**
+     * How long the reason for a dictation that came to nothing stays before the pill
+     * hides. Two words take well under a second to read; much longer and the pill is in
+     * the way of the next attempt, which is what usually follows.
+     */
+    private static final int DISCARD_FRAMES = 45;
 
     enum Phase {
         HIDDEN,
@@ -83,7 +90,9 @@ public class RecordingIndicator implements SmartLifecycle {
         /** The microphone stopped by itself and the key is still down. Nothing is being heard. */
         STOPPED,
         /** The model is running. */
-        WORKING
+        WORKING,
+        /** The dictation came to nothing. Says why for a moment, then the pill hides. */
+        DISMISSED
     }
 
     private final Settings settings;
@@ -106,7 +115,7 @@ public class RecordingIndicator implements SmartLifecycle {
 
     private void build() {
         try {
-            meter = new Meter(microphone, this::fit);
+            meter = new Meter(microphone, this::captionLeft);
             window = new JWindow();
             window.setAlwaysOnTop(true);
             // Both calls are needed: the first refuses keyboard focus, the second stops
@@ -216,9 +225,72 @@ public class RecordingIndicator implements SmartLifecycle {
         show(Phase.HIDDEN, null);
     }
 
+    /**
+     * The pill used to hide the instant a dictation was discarded, whatever the reason,
+     * and the reason reached only the log: a tap that was too short, a microphone that
+     * delivered nothing and a model that failed all looked like a key that had not been
+     * heard. Now it stays for a moment to say which.
+     *
+     * <p>Nothing here shows the window, it is only ever kept: the caption is for someone
+     * who was already looking at the pill, and a window that appears is one more chance
+     * to take focus.
+     */
     @EventListener
     public void onDiscarded(SessionEvents.DictationDiscarded event) {
-        show(Phase.HIDDEN, null);
+        String caption = discardCaption(event.reason());
+        if (caption == null) {
+            show(Phase.HIDDEN, null);
+            return;
+        }
+        SwingUtilities.invokeLater(() -> {
+            if (window == null) {
+                return;
+            }
+            if (!window.isVisible()) {
+                hide();
+                return;
+            }
+            meter.dismiss(caption, DISCARD_FRAMES);
+            fit();
+        });
+    }
+
+    /** On the event thread, told by the meter that a caption has left by itself. */
+    private void captionLeft() {
+        if (meter.dismissed()) {
+            hide();
+        } else {
+            fit();
+        }
+    }
+
+    /** On the event thread. */
+    private void hide() {
+        if (window == null) {
+            return;
+        }
+        meter.idle();
+        window.setVisible(false);
+        fit();
+    }
+
+    /**
+     * What to say before the pill goes, or null to go at once.
+     *
+     * <p>Escape says nothing. The user pressed it themselves and knows what they did; the
+     * pill vanishing at that instant is the confirmation, and holding it on screen for a
+     * second and a half to say "Cancelled" would make the one action meant to get out of
+     * the way feel slow.
+     */
+    static String discardCaption(SessionEvents.DictationDiscarded.Reason reason) {
+        return switch (reason) {
+            case CANCELLED -> null;
+            case TOO_SHORT -> "Too short";
+            case NOTHING_HEARD -> "Nothing heard";
+            case SILENT_MICROPHONE -> "No sound from the microphone";
+            case NOTHING_LEFT -> "Nothing to paste";
+            case ERROR -> "Could not transcribe, see the log";
+        };
     }
 
     /** The symbol printed on the key, without the side: the user has just pressed it twice. */
@@ -239,9 +311,7 @@ public class RecordingIndicator implements SmartLifecycle {
                 return;
             }
             if (phase == Phase.HIDDEN) {
-                meter.idle();
-                window.setVisible(false);
-                fit();
+                hide();
                 return;
             }
             meter.set(phase, caption);
@@ -370,6 +440,25 @@ public class RecordingIndicator implements SmartLifecycle {
             repaint();
         }
 
+        /**
+         * The dictation is over and nothing came of it: flat grey bars and the reason,
+         * for {@code frames} ticks. After that {@link #dismissed()} is true and the owner
+         * is told through the same callback as for any caption that leaves by itself, so
+         * the wait costs no timer of its own.
+         */
+        void dismiss(String text, int frames) {
+            if (phase == Phase.HIDDEN) {
+                return;
+            }
+            set(Phase.DISMISSED, null);
+            nudge(text, frames);
+        }
+
+        /** True once the reason has been shown for its time: there is nothing left to show. */
+        boolean dismissed() {
+            return phase == Phase.DISMISSED && nudge == null;
+        }
+
         /** A caption over the current one that removes itself after {@code frames} ticks. */
         void nudge(String text, int frames) {
             if (phase == Phase.HIDDEN) {
@@ -418,11 +507,13 @@ public class RecordingIndicator implements SmartLifecycle {
             Draw.strokeRound(g2, EDGE, 0, 0, w, h, h);
 
             boolean working = phase == Phase.WORKING;
-            boolean stopped = phase == Phase.STOPPED;
+            // Both mean "nothing is being heard": the same grey, told apart by the caption.
+            boolean stopped = phase == Phase.STOPPED || phase == Phase.DISMISSED;
 
             // The dot says which state this is without any text to read: red while the
             // microphone is open, amber while the model runs, grey when the microphone
-            // has stopped and nothing is happening until the key comes up.
+            // has stopped and nothing is happening until the key comes up, or when the
+            // dictation is over and came to nothing.
             g2.setColor(working ? Ink.AMBER : stopped ? Ink.FAINT : Ink.ACCENT);
             g2.fillOval(18, (h - DOT) / 2, DOT, DOT);
             if (phase == Phase.HANDS_FREE) {

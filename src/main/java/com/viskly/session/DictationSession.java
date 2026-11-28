@@ -20,6 +20,7 @@ import com.viskly.audio.Recorder;
 import com.viskly.audio.SpeechPadding;
 import com.viskly.config.VisklyProperties;
 import com.viskly.hotkey.HotkeyListener;
+import com.viskly.session.SessionEvents.DictationDiscarded.Reason;
 import com.viskly.settings.Settings;
 import com.viskly.text.TextProcessor;
 
@@ -81,6 +82,18 @@ public class DictationSession {
             @Override
             public boolean isReady() {
                 return engine.isReady();
+            }
+
+            @Override
+            public Unready whyNotReady() {
+                // In this order: a load in progress outranks the failure of an earlier
+                // one, which the engine keeps until a load succeeds.
+                if (engine.isSwitching()) {
+                    return Unready.LOADING;
+                }
+                return engine.lastFailure()
+                        .map(failure -> Unready.failed(failure.reason()))
+                        .orElse(Unready.MISSING);
             }
 
             @Override
@@ -165,7 +178,14 @@ public class DictationSession {
             }
             if (state == State.IDLE && !engine.isReady()) {
                 // Recording audio we cannot transcribe would only produce a silent failure.
-                events.publishEvent(new SessionEvents.ModelMissing());
+                // Which event says what the user can do about it: download a model, wait
+                // a few seconds, or choose another one.
+                Transcriber.Unready why = engine.whyNotReady();
+                events.publishEvent(switch (why.kind()) {
+                    case MISSING -> new SessionEvents.ModelMissing();
+                    case LOADING -> new SessionEvents.ModelLoading();
+                    case FAILED -> new SessionEvents.ModelFailed(why.reason());
+                });
                 return;
             }
             carryOut(gesture.press());
@@ -238,7 +258,7 @@ public class DictationSession {
         hotkey.recordingInProgress(false);
         state = State.IDLE;
         events.publishEvent(new SessionEvents.DictationDiscarded(
-                "too short: " + millis(samples) + " ms"));
+                Reason.TOO_SHORT, "too short: " + millis(samples) + " ms"));
     }
 
     /** Under the lock, in RECORDING: the audio is complete, transcribe it. */
@@ -254,7 +274,7 @@ public class DictationSession {
             // film subtitles. We do not call the model, so it never gets the chance.
             state = State.IDLE;
             events.publishEvent(new SessionEvents.DictationDiscarded(
-                    "too short: " + audioMillis + " ms"));
+                    Reason.TOO_SHORT, "too short: " + audioMillis + " ms"));
             return;
         }
         state = State.TRANSCRIBING;
@@ -302,8 +322,19 @@ public class DictationSession {
             hotkey.recordingInProgress(false);
             gesture.reset();
             state = State.IDLE;
-            events.publishEvent(new SessionEvents.DictationDiscarded("cancelled with Escape"));
+            events.publishEvent(new SessionEvents.DictationDiscarded(
+                    Reason.CANCELLED, "cancelled with Escape"));
         }
+    }
+
+    /** Stops at the first sample that is not zero, which for a working microphone is the first. */
+    private static boolean silent(float[] samples) {
+        for (float sample : samples) {
+            if (sample != 0f) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** Never under the lock: this is the slow part, and presses during it must be answered. */
@@ -318,19 +349,26 @@ public class DictationSession {
                     new TranscriptionEngine.Request(language, text.hint()));
             int asrMillis = (int) ((System.nanoTime() - started) / 1_000_000);
             if (raw.isBlank()) {
-                events.publishEvent(new SessionEvents.DictationDiscarded(
-                        "the model returned no text (" + audioMillis + " ms of audio)"));
+                // Told apart only here, after the fact, so that a recording of nothing
+                // but zeros is still given to the model exactly as it always was.
+                events.publishEvent(silent(samples)
+                        ? new SessionEvents.DictationDiscarded(Reason.SILENT_MICROPHONE,
+                                "the microphone delivered only zeros (" + audioMillis + " ms of audio)")
+                        : new SessionEvents.DictationDiscarded(Reason.NOTHING_HEARD,
+                                "the model returned no text (" + audioMillis + " ms of audio)"));
                 return;
             }
             String processed = text.process(raw, language);
             if (processed.isBlank()) {
-                events.publishEvent(new SessionEvents.DictationDiscarded("nothing left after clean-up"));
+                events.publishEvent(new SessionEvents.DictationDiscarded(
+                        Reason.NOTHING_LEFT, "nothing left after clean-up"));
                 return;
             }
             events.publishEvent(new SessionEvents.TranscriptReady(processed, raw, asrMillis, audioMillis));
         } catch (RuntimeException e) {
             log.error("Transcription failed", e);
-            events.publishEvent(new SessionEvents.DictationDiscarded("error: " + e.getMessage()));
+            events.publishEvent(new SessionEvents.DictationDiscarded(
+                    Reason.ERROR, "error: " + e.getMessage()));
         } finally {
             // Only now, after the listeners have delivered the text: set earlier, a new
             // recording could start while the previous transcript is still being pasted.

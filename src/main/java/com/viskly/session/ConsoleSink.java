@@ -57,6 +57,21 @@ public class ConsoleSink {
 
     @EventListener
     public void onDiscarded(SessionEvents.DictationDiscarded event) {
-        log.info("· skipped ({})", event.reason());
+        log.info("· skipped ({})", event.detail());
+    }
+
+    @EventListener
+    public void onNotPasted(SessionEvents.TextNotPasted event) {
+        log.info("· not pasted ({})", event.cause());
+    }
+
+    @EventListener
+    public void onModelLoading(SessionEvents.ModelLoading event) {
+        log.info("· shortcut ignored, the model is still loading");
+    }
+
+    @EventListener
+    public void onModelFailed(SessionEvents.ModelFailed event) {
+        log.info("· shortcut ignored, the model did not load ({})", event.reason());
     }
 }

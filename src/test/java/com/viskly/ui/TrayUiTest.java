@@ -8,6 +8,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import org.junit.jupiter.api.Test;
 
 import com.viskly.audio.Recorder;
+import com.viskly.session.SessionEvents.TextNotPasted.Cause;
 
 /** The wording of the notices. The menu bar item itself needs a menu bar. */
 class TrayUiTest {
@@ -47,7 +48,43 @@ class TrayUiTest {
     }
 
     @Test
+    void aPasteWithoutAccessibilitySaysWhyAndWhatToDo() {
+        assertThat(TrayUi.notPastedNotice(Cause.NO_ACCESSIBILITY)).containsExactly(
+                "Viskly could not paste",
+                "Viskly cannot paste without Accessibility. The text is on the clipboard: "
+                        + "press Cmd+V. Open Settings > Permissions to allow it.");
+    }
+
+    @Test
+    void aPasteThatFailedWithTheConsentDoesNotSendTheUserToPermissions() {
+        assertThat(TrayUi.notPastedNotice(Cause.NOT_DELIVERED)[1])
+                .isEqualTo("The text is on the clipboard: press Cmd+V.")
+                .doesNotContain("Accessibility");
+    }
+
+    @Test
+    void aClipboardThatCouldNotBeWrittenIsNotAnnouncedAsTextInTheClipboard() {
+        String[] notice = TrayUi.notPastedNotice(Cause.CLIPBOARD_FAILED);
+        assertThat(notice[0]).isEqualTo("Viskly could not deliver the text");
+        assertThat(notice[1]).doesNotContain("Cmd+V").contains("Paste last dictation");
+    }
+
+    @Test
+    void aModelThatDidNotLoadIsReportedWithTheEnginesReason() {
+        assertThat(TrayUi.modelFailedNotice("The file is not a whisper.cpp model")).containsExactly(
+                "Viskly could not load its model",
+                "The file is not a whisper.cpp model. Opening settings to choose another.");
+        assertThat(TrayUi.modelFailedNotice("Already a sentence.")[1])
+                .isEqualTo("Already a sentence. Opening settings to choose another.");
+        assertThat(TrayUi.modelFailedNotice(" ")[1]).isEqualTo("Opening settings to choose another.");
+        assertThat(TrayUi.modelFailedNotice(null)[1]).isEqualTo("Opening settings to choose another.");
+    }
+
+    @Test
     void noNoticeCarriesAnEmDash() {
+        for (Cause cause : Cause.values()) {
+            assertThat(String.join(" ", TrayUi.notPastedNotice(cause))).doesNotContain("\u2014");
+        }
         for (Recorder.CutShort reason : Recorder.CutShort.values()) {
             for (boolean held : new boolean[] {true, false}) {
                 assertThat(String.join(" ", TrayUi.cutShortNotice(reason, held, 300)))

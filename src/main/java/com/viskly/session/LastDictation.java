@@ -107,17 +107,18 @@ public class LastDictation implements DisposableBean {
         background.execute(() -> report(injector.copy(last), false));
     }
 
-    /** The same words as {@link InjectionSink}: it is the same failure, seen by the same user. */
+    /** The same causes as {@link InjectionSink}: it is the same failure, seen by the same user. */
     private void report(TextInjector.Result result, boolean wantedPaste) {
         switch (result) {
             case PASTED -> log.debug("Pasted the last dictation again");
             case CLIPBOARD_ONLY -> {
                 if (wantedPaste) {
-                    events.publishEvent(new SessionEvents.TextNotPasted("Paste it yourself: Cmd+V"));
+                    events.publishEvent(
+                            SessionEvents.TextNotPasted.clipboardOnly(injector.canPaste()));
                 }
             }
-            case FAILED -> events.publishEvent(
-                    new SessionEvents.TextNotPasted("Could not even reach the clipboard"));
+            case FAILED -> events.publishEvent(new SessionEvents.TextNotPasted(
+                    SessionEvents.TextNotPasted.Cause.CLIPBOARD_FAILED));
         }
     }
 

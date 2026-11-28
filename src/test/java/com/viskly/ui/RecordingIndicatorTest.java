@@ -11,6 +11,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
 import com.viskly.audio.Recorder;
+import com.viskly.session.SessionEvents.DictationDiscarded.Reason;
 import com.viskly.ui.RecordingIndicator.Meter;
 import com.viskly.ui.RecordingIndicator.Phase;
 
@@ -141,6 +142,105 @@ class RecordingIndicatorTest {
         assertThat(RecordingIndicator.handsFreeCaption("FN")).isEqualTo("Press fn to finish");
         assertThat(RecordingIndicator.stoppedCaption(Recorder.CutShort.DEVICE_LOST))
                 .isEqualTo("Microphone lost, release the key");
+    }
+
+    // ---------- a dictation that came to nothing ----------
+
+    @Test
+    void aDiscardedDictationSaysWhyForItsFramesAndOnlyThenIsDone() {
+        meter.set(Phase.RECORDING, null);
+        int plain = meter.getPreferredSize().width;
+
+        meter.dismiss("Too short", 45);
+
+        assertThat(meter.shownCaption()).isEqualTo("Too short");
+        assertThat(meter.getPreferredSize().width).isGreaterThan(plain);
+        assertThat(meter.dismissed()).as("still being read").isFalse();
+        for (int i = 0; i < 44; i++) {
+            meter.tick();
+        }
+        assertThat(meter.shownCaption()).as("one frame short of a second and a half").isEqualTo("Too short");
+        assertThat(meter.dismissed()).isFalse();
+        assertThat(resizes).hasValue(0);
+
+        meter.tick();
+
+        assertThat(meter.shownCaption()).isNull();
+        assertThat(meter.dismissed()).as("the owner hides the pill on this").isTrue();
+        assertThat(resizes).as("told exactly once").hasValue(1);
+        meter.idle();
+        assertThat(meter.dismissed()).isFalse();
+    }
+
+    @Test
+    void theReasonIsCountedOnTheMetersOwnClockNotOnATimerOfItsOwn() {
+        meter.set(Phase.WORKING, null);
+        meter.dismiss("Nothing heard", 45);
+        assertThat(meter.animating()).as("the one timer, still running").isTrue();
+
+        meter.idle();
+
+        assertThat(meter.animating()).as("and nothing else to stop").isFalse();
+    }
+
+    @Test
+    void aDiscardedDictationStopsShowingLevels() {
+        meter.setSize(meter.getPreferredSize());
+        meter.set(Phase.RECORDING, null);
+        for (int i = 0; i < 18; i++) {
+            meter.tick();
+        }
+        int loud = brightPixels();
+
+        meter.dismiss("Too short", 45);
+        meter.tick();
+
+        assertThat(brightPixels()).as("flat: the microphone is closed").isLessThan(loud);
+        meter.idle();
+    }
+
+    @Test
+    void aNewRecordingDuringTheReasonTakesThePillOver() {
+        meter.set(Phase.RECORDING, null);
+        meter.dismiss("Too short", 45);
+        meter.tick();
+
+        meter.set(Phase.RECORDING, null);
+        for (int i = 0; i < 60; i++) {
+            meter.tick();
+        }
+
+        assertThat(meter.shownCaption()).isNull();
+        assertThat(meter.dismissed()).as("the pill must not hide under a live recording").isFalse();
+        assertThat(resizes).hasValue(0);
+        meter.idle();
+    }
+
+    @Test
+    void aHiddenPillIsNotBroughtBackToSayWhy() {
+        meter.dismiss("Too short", 45);
+
+        assertThat(meter.shownCaption()).isNull();
+        assertThat(meter.animating()).isFalse();
+    }
+
+    @Test
+    void everyReasonButEscapeHasAShortCaption() {
+        assertThat(RecordingIndicator.discardCaption(Reason.CANCELLED))
+                .as("the user did it themselves: the pill just goes").isNull();
+        assertThat(RecordingIndicator.discardCaption(Reason.TOO_SHORT)).isEqualTo("Too short");
+        assertThat(RecordingIndicator.discardCaption(Reason.NOTHING_HEARD)).isEqualTo("Nothing heard");
+        assertThat(RecordingIndicator.discardCaption(Reason.SILENT_MICROPHONE))
+                .isEqualTo("No sound from the microphone");
+        assertThat(RecordingIndicator.discardCaption(Reason.NOTHING_LEFT)).isEqualTo("Nothing to paste");
+        assertThat(RecordingIndicator.discardCaption(Reason.ERROR))
+                .isEqualTo("Could not transcribe, see the log");
+        for (Reason reason : Reason.values()) {
+            String caption = RecordingIndicator.discardCaption(reason);
+            if (caption != null) {
+                assertThat(caption).doesNotContain("\u2014").hasSizeLessThanOrEqualTo(34);
+            }
+        }
     }
 
     /** Pixels of the bar colours, ivory or the grey of a stopped recording. */
