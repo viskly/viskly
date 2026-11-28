@@ -18,7 +18,8 @@ logging:
     console: "%d{HH:mm:ss.SSS} %-5level %-22logger{0} %msg%n"
 
 viskly:
-  # Fetch the model with scripts/get-model.sh
+  # Used when no model has been chosen in the settings. The Models section downloads one;
+  # scripts/get-model.sh fetches this file from a terminal.
   model-path: ${user.home}/.viskly/models/ggml-large-v3-turbo-q5_0.bin
   # Recognition language, ISO-639-1. This one is content, not a leftover.
   language: pl
@@ -29,7 +30,8 @@ viskly:
   threads: 0
 
   hotkey:
-    # RIGHT_COMMAND | LEFT_COMMAND | RIGHT_OPTION | LEFT_OPTION | RIGHT_CONTROL | FN
+    # RIGHT_COMMAND | LEFT_COMMAND | RIGHT_OPTION | LEFT_OPTION | RIGHT_CONTROL |
+    # LEFT_CONTROL | RIGHT_SHIFT | LEFT_SHIFT | FN
     # Hold the key and it records. Release it and it transcribes. With hands-free on in
     # the settings, tapping it twice keeps recording until it is pressed again.
     key: RIGHT_COMMAND

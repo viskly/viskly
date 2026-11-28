@@ -169,8 +169,8 @@ public class DictationSession {
     }
 
     /**
-     * We only subscribe once the whole context is up: the model is in memory, the
-     * microphone is open. The first key press has to behave like the hundredth.
+     * We only subscribe once the whole context is up and the microphone is open. The model
+     * may still be loading; a press before it is ready is answered with a caption. The first key press has to behave like the hundredth.
      */
     @EventListener(ApplicationReadyEvent.class)
     public void onReady() {

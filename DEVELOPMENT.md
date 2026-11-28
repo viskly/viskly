@@ -32,6 +32,10 @@ mvn test -Dtest=ModelBenchmark -Dsurefire.failIfNoSpecifiedTests=false \
     -Dviskly.bench.models=$HOME/.viskly/models -Dviskly.bench.audio=/tmp/bench-audio
 ```
 
+`RealModelDictationTest` is opt-in the same way: `-Dviskly.e2e.models=<dir>
+-Dviskly.e2e.audio=<dir>` dictates those recordings through real models and the wired
+session.
+
 `-Dviskly.bench.only=<id>,<id>` narrows it to some models and `-Dviskly.bench.floors=true`
 repeats the audio-context measurement. It reads the models and writes
 `target/model-benchmark.md`. What the numbers mean is in [docs/models.md](docs/models.md).

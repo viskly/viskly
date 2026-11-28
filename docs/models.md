@@ -5,7 +5,7 @@ add another.
 
 ## Which one to pick
 
-The Model tab lists the models below. Each is downloaded on request, from a pinned address
+The Models section of the settings lists the models below. Each is downloaded on request, from a pinned address
 and checked against a SHA-256, and switching between installed ones takes a few seconds and
 no restart.
 
@@ -169,7 +169,7 @@ on the processor.
   1.3 GB.
 - **At most four threads**, however many the configuration asks for. Four is what it was
   measured with, and the interface has to stay smooth while a transcription runs.
-- **Long recordings are cut into pieces of 15 to 20 seconds**, at the quietest point near
+- **Long recordings are cut into pieces of 15 to about 20 seconds**, at the quietest point near
   each boundary, and the texts joined. The publishers of the Parakeet export measured why:
   three minutes decoded whole came out with 66% word errors and 1.6 GB of extra memory,
   against 15% and 142 MB in pieces. A cut can land between two clauses, and the model then
@@ -236,7 +236,7 @@ requires (see the trap in DEVELOPMENT.md), and below the ceiling of 1500.
 ## Other ggml files
 
 Any multilingual or English-only ggml model can be added with **Choose a file** in the
-Model tab, without a catalogue entry. These are the ones worth knowing about, all from
+Models section, without a catalogue entry. These are the ones worth knowing about, all from
 `huggingface.co/ggerganov/whisper.cpp`:
 
 | Model | Size | When it makes sense |
