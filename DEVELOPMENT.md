@@ -8,6 +8,7 @@ code: how to build it, what already went wrong, and why things are the way they 
 
 ```bash
 export JAVA_HOME=$(/usr/libexec/java_home -v 25)   # required; check it with java -version, see the traps
+mvn validate                                        # once per machine: fetch the sherpa-onnx jars
 mvn verify                                          # compile and run the tests
 mvn spring-boot:run                                 # development
 ./scripts/build-app.sh --install                    # build Viskly.app into /Applications
@@ -16,8 +17,11 @@ mvn spring-boot:run                                 # development
 ./scripts/get-model.sh                              # fetch the default model outside the app
 ```
 
-The first build has to be online: `validate` fetches the sherpa-onnx jars from their GitHub
-release. After that `mvn -o` works.
+`mvn validate` has to come first on a machine that never built the project, and online: it
+fetches the sherpa-onnx jars from their GitHub release into the local repository. Maven
+resolves a build's dependencies before its first phase, so `mvn verify` alone fails there
+with "Could not find artifact com.k2fsa.sherpa.onnx". After that one run everything works,
+`mvn -o` included, and `build-app.sh` does it by itself.
 
 A build meant for any other Mac needs a self-contained JDK such as Temurin 25:
 `VISKLY_JDK=<its Contents/Home> ./scripts/build-app.sh`. Homebrew's openjdk works for
@@ -251,9 +255,10 @@ Every one of these was hit for real. They fail silently, which is why they are l
   loaded from `Contents/app/natives` (`sherpa_onnx.native.path`), and without that option
   sherpa-onnx unpacks them into a temporary directory at first use. A newer release means
   changing the version and all three hashes in the pom together (the Java jar and both
-  native jars). And because the fetch is bound to `validate`, a goal run on its own, such
-  as `mvn dependency:tree`, on a machine that never built the project needs one
-  `mvn validate` first.
+  native jars). And the fetch is bound to `validate`, but Maven resolves dependencies
+  before the first phase of a build, so on a machine that never built the project
+  `mvn validate` has to be a run of its own before anything else; CI and `build-app.sh` do
+  that.
 - **A Swing Timer started by the indicator ticks inside tests.** The pill's meter starts a
   30 frames per second timer whenever it shows, and a test that counts frames by calling
   `tick()` gets frames of the timer's own in between. Tests build the meter with

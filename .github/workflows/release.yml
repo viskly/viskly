@@ -57,6 +57,11 @@ jobs:
             exit 1
           fi
 
+      # Its own run: Maven resolves a build's dependencies before the first phase, so
+      # the run that fetches the sherpa-onnx jars cannot also be the one that uses them.
+      - name: Fetch sherpa-onnx
+        run: mvn -B -q validate
+
       - name: Test
         run: mvn -B -q test
 

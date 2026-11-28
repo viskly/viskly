@@ -27,8 +27,10 @@
       checksum we control, a second repository consulted for every artifact, and v2.0.3 is
       broken there. So the jars come from the project's own GitHub release instead, each
       pinned to a SHA-256 below, and are put into the local repository during "validate"
-      (see the plugins further down). After one online build, mvn -o works: the download
-      plugin keeps what it fetched in the local repository's cache.
+      (see the plugins further down). Maven resolves dependencies before the first phase,
+      so on a machine that never built the project "mvn validate" has to be a run of its
+      own, once. After that mvn -o works: the download plugin keeps what it fetched in
+      the local repository's cache.
 
       Moving to a newer release means changing the version and all three hashes together;
       take the hashes from the release's asset digests and check them against a download.
@@ -84,9 +86,9 @@
     <plugins>
       <!--
         Fetches the sherpa-onnx jar from its GitHub release and refuses it unless the
-        SHA-256 matches. Bound to "validate" so the jar is in the local repository before
-        anything resolves dependencies; a goal run on its own (mvn dependency:tree) on a
-        machine that never built the project needs one "mvn validate" first.
+        SHA-256 matches. Bound to "validate", which resolves nothing, so "mvn validate" on its own
+        works on a machine that never built the project and leaves the jar in the local
+        repository for every run after it.
       -->
       <plugin>
         <groupId>io.github.download-maven-plugin</groupId>

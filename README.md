@@ -33,7 +33,7 @@ repository and checks only its header and that it is not suspiciously small; the
 appears in Models. It does not fetch the sherpa-onnx models; those come from the Models
 section.
 
-For working on the code, `mvn spring-boot:run` is enough. It needs JDK 25
+For working on the code, `mvn validate` once and `mvn spring-boot:run` after it is enough. It needs JDK 25
 (`brew install openjdk@25`) and Maven; [DEVELOPMENT.md](DEVELOPMENT.md) has the rest.
 
 ## Permissions

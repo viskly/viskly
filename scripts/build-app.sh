@@ -167,6 +167,10 @@ macho_kind() {
 
 echo "==> Building the jar"
 cd "${ROOT}"
+# Its own run, and first: Maven resolves a build's dependencies before the first phase, so
+# on a machine that never built the project the sherpa-onnx jars have to be fetched by a
+# run that does not need them yet.
+mvn -q validate
 mvn -q clean package -DskipTests
 
 JAR="$(find "${ROOT}/target" -maxdepth 1 -name '*.jar' ! -name '*.original' | head -1)"
