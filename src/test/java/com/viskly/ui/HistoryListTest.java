@@ -79,7 +79,6 @@ class HistoryListTest {
         if (scroll != null) {
             SwingUtilities.invokeAndWait(scroll::removeNotify);
         }
-        HistoryList.source(null);
         store.destroy();
     }
 
@@ -158,17 +157,8 @@ class HistoryListTest {
     }
 
     @Test
-    void aListBuiltWithNoArgumentsFindsTheStoreThroughTheBridge() throws Exception {
-        HistoryList.source(store);
-
-        showIn(new HistoryList());
-
-        assertThat(searchField()).isNotNull();
-    }
-
-    @Test
     void withNoStoreItIsThePlainListItAlwaysWas() throws Exception {
-        showIn(new HistoryList());
+        showIn(new HistoryList(null));
 
         assertThat(scroll.getColumnHeader()).isNull();
         assertThat(cards()).hasSize(4);

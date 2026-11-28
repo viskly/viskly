@@ -137,10 +137,9 @@ public final class UiShots {
         HistoryList[] list = new HistoryList[1];
         JScrollPane[] scroll = new JScrollPane[1];
         SwingUtilities.invokeAndWait(() -> {
-            // Built the way the settings window builds it: no arguments, the store through
-            // the bridge, the list inside the theme's scroll pane.
-            HistoryList.source(history);
-            list[0] = new HistoryList();
+            // Built the way the settings window builds it: over the store, inside the
+            // theme's scroll pane.
+            list[0] = new HistoryList(history);
             scroll[0] = Scroll.of(list[0]);
             JPanel root = new JPanel(new java.awt.BorderLayout());
             root.setBackground(Ink.VOID);
