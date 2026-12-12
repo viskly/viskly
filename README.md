@@ -1,7 +1,7 @@
-# Viskly
+# Viskly: offline speech to text for macOS
 
 Local dictation on macOS. Hold a key, talk, let go: the text appears where your cursor
-was. No byte of audio leaves the machine.
+was. Speech recognition runs on your Mac and no byte of audio leaves it.
 
 ```
 hotkey (CGEventTap) → microphone (16 kHz mono) → whisper.cpp → clipboard + ⌘V
