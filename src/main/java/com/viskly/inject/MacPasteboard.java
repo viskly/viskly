@@ -54,6 +54,8 @@ final class MacPasteboard {
     private final MethodHandle poolPop;
     /** id (id, SEL) */
     private final MethodHandle sendForObject;
+    /** NSInteger (id, SEL) */
+    private final MethodHandle sendForLong;
     /** NSInteger (id, SEL, NSUInteger) */
     private final MethodHandle sendWithLong;
     /** id (id, SEL, const char *) */
@@ -79,6 +81,8 @@ final class MacPasteboard {
                 FunctionDescriptor.ofVoid(ADDRESS));
         this.sendForObject = linker.downcallHandle(msgSend,
                 FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS));
+        this.sendForLong = linker.downcallHandle(msgSend,
+                FunctionDescriptor.of(JAVA_LONG, ADDRESS, ADDRESS));
         this.sendWithLong = linker.downcallHandle(msgSend,
                 FunctionDescriptor.of(JAVA_LONG, ADDRESS, ADDRESS, JAVA_LONG));
         this.sendWithCString = linker.downcallHandle(msgSend,
@@ -123,6 +127,29 @@ final class MacPasteboard {
         } catch (Throwable t) {
             log.warn("Could not write to NSPasteboard", t);
             return false;
+        }
+    }
+
+    /**
+     * The general pasteboard's change count: it moves every time anyone, us included,
+     * puts new content there. Remembered right after our own write, it tells whether the
+     * transcript is still what the pasteboard holds without reading the content back.
+     *
+     * @return -1 when it could not be read; the caller then compares text instead
+     */
+    long changeCount() {
+        try (Arena call = Arena.ofConfined()) {
+            MemorySegment pool = (MemorySegment) poolPush.invokeExact();
+            try {
+                MemorySegment board = (MemorySegment) sendForObject.invokeExact(
+                        cls(call, "NSPasteboard"), sel(call, "generalPasteboard"));
+                return (long) sendForLong.invokeExact(board, sel(call, "changeCount"));
+            } finally {
+                poolPop.invokeExact(pool);
+            }
+        } catch (Throwable t) {
+            log.debug("Could not read the pasteboard change count", t);
+            return -1;
         }
     }
 

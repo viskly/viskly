@@ -54,7 +54,7 @@ signature hash, so **every rebuild wipes the Accessibility consent**.
 | `viskly.audio.max-seconds` | `60` | hard limit on one dictation |
 | `viskly.audio.min-speech-millis` | `300` | below this we do not call the model |
 | `viskly.inject.enabled` | `true` | `false` = text only goes to the log |
-| `viskly.inject.restore-delay-millis` | `200` | when the previous clipboard content comes back |
+| `viskly.inject.restore-delay-millis` | `750` | when the previous clipboard content comes back, if the transcript is still on the clipboard |
 | `viskly.ui.indicator-bottom-margin` | `40` | indicator distance from the top edge of the Dock |
 | `viskly.asr.trim-audio-context` | `true` | trims the encoder input to the real recording length |
 | `viskly.asr.audio-context-padding` | `96` | safety margin in frames for the above |
