@@ -72,6 +72,8 @@ public final class MacTextInjector implements TextInjector {
     /** Null if AppKit could not be reached, in which case AWT carries the text alone. */
     private final MacPasteboard pasteboard = openPasteboard();
     private final int settleMillis;
+    /** Created on the first paste, when the clipboard is first reached. */
+    private ClipboardRestore restore;
     /** Read on every paste: the settings window changes it while the application runs. */
     private final IntSupplier restoreDelayMillis;
 
@@ -125,10 +127,11 @@ public final class MacTextInjector implements TextInjector {
         if (!put(clipboard, text)) {
             return Result.FAILED;
         }
+        ClipboardRestore.Mark mark = restoreFor(clipboard).mark(text);
 
         // On both CLIPBOARD_ONLY paths below the previous content is deliberately not put
         // back. The user has just been told to paste the text themselves, and restoring
-        // the old clipboard 200 ms later made that Cmd+V paste something else entirely.
+        // the old clipboard a moment later made that Cmd+V paste something else entirely.
         if (!trusted()) {
             log.warn("""
                     The text is in the clipboard, but I cannot paste it: no Accessibility
@@ -149,7 +152,7 @@ public final class MacTextInjector implements TextInjector {
             return Result.CLIPBOARD_ONLY;
         }
 
-        restoreLater(clipboard, previous);
+        restoreFor(clipboard).later(mark, previous);
         return Result.PASTED;
     }
 
@@ -250,18 +253,30 @@ public final class MacTextInjector implements TextInjector {
     }
 
     /**
-     * Restores the previous text in the background. The target application reads the
-     * clipboard asynchronously, so restoring immediately after the paste can swap the
-     * content out from under it.
+     * The target application reads the clipboard asynchronously, so the restore waits for
+     * the configured delay and then only goes ahead if the transcript is still there; see
+     * {@link ClipboardRestore}.
      */
-    private void restoreLater(Clipboard clipboard, String previous) {
-        if (previous == null) {
-            return;
+    private synchronized ClipboardRestore restoreFor(Clipboard clipboard) {
+        if (restore == null) {
+            restore = new ClipboardRestore(new ClipboardRestore.Board() {
+                @Override
+                public long changeCount() {
+                    return pasteboard != null ? pasteboard.changeCount() : -1;
+                }
+
+                @Override
+                public String text() {
+                    return readText(clipboard);
+                }
+
+                @Override
+                public boolean write(String text) {
+                    return MacTextInjector.this.write(clipboard, new StringSelection(text));
+                }
+            }, restoreDelayMillis, MacTextInjector::sleep);
         }
-        Thread.ofVirtual().name("viskly-clipboard-restore").start(() -> {
-            sleep(restoreDelayMillis.getAsInt());
-            write(clipboard, new StringSelection(previous));
-        });
+        return restore;
     }
 
     private static MacPasteboard openPasteboard() {

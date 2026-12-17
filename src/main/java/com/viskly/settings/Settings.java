@@ -169,7 +169,7 @@ public class Settings {
 
     /** Clamped: a negative delay made Thread.sleep throw and the clipboard never came back. */
     public int restoreDelayMillis() {
-        return Math.clamp(intValue("inject.restoreDelayMillis", 200), 0, MAX_RESTORE_DELAY_MILLIS);
+        return Math.clamp(intValue("inject.restoreDelayMillis", 750), 0, MAX_RESTORE_DELAY_MILLIS);
     }
 
     public void restoreDelayMillis(int value) {

@@ -42,9 +42,10 @@ viskly:
     enabled: true
     # Pause between writing the clipboard and sending Cmd+V
     settle-millis: 40
-    # After this many ms the previous clipboard content is restored; too short and the
-    # target application pastes the restored content instead
-    restore-delay-millis: 200
+    # After this many ms the previous clipboard content is restored, if the transcript is
+    # still on the clipboard. Too short and a busy target application (Electron apps under
+    # load) pastes the restored content instead; 200 was too short in practice
+    restore-delay-millis: 750
 
   ui:
     # Distance of the pill from the top edge of the Dock. Increase it to sit higher.
